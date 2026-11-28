@@ -246,7 +246,7 @@ object DownloadDiscoveryEngine {
             File("$extRoot/Download/WeiXin")
         )
         for (d in directPrivateDirs) {
-            if (d.exists() && d.canRead() && (runCatching { d.listFiles()?.isNotEmpty() }.getOrDefault(false))) {
+            if (d.exists() && d.canRead() && runCatching { d.listFiles()?.isNotEmpty() == true }.getOrDefault(false)) {
                 privateReadable = true
             }
         }

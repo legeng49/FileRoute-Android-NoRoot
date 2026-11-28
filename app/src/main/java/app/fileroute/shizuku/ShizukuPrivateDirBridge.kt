@@ -412,24 +412,24 @@ object ShizukuPrivateDirBridge {
         val s = '$'
         return listOf(
             "for U in /storage/emulated/0 /storage/emulated/999; do",
-            "  MM="${s}U/Android/data/com.tencent.mm/MicroMsg"",
-            "  if [ -d "${s}MM" ]; then",
+            "  MM=\"${s}U/Android/data/com.tencent.mm/MicroMsg\"",
+            "  if [ -d \"${s}MM\" ]; then",
             "    for SUB in Download WeiXin attachment attachment2; do",
-            "      [ -d "${s}MM/${s}SUB" ] && echo "${s}MM/${s}SUB"",
+            "      [ -d \"${s}MM/${s}SUB\" ] && echo \"${s}MM/${s}SUB\"",
             "    done",
-            "    for ACC in "${s}MM"/*; do",
-            "      [ -d "${s}ACC" ] || continue",
-            "      BASE="${s}{ACC##*/}"",
-            "      case "${s}BASE" in",
+            "    for ACC in \"${s}MM\"/*; do",
+            "      [ -d \"${s}ACC\" ] || continue",
+            "      BASE=\"${s}{ACC##*/}\"",
+            "      case \"${s}BASE\" in",
             "        Download|WeiXin|attachment|attachment2|image|image2|avatar|voice|voice2|video|sfs|sns|emoji|xlog|crash|fts|tmp|temp|finder|live|wallet|game|miniprogram) continue ;;",
             "      esac",
             "      for SUB in attachment attachment2 Download openapi openim record favorite file files; do",
-            "        [ -d "${s}ACC/${s}SUB" ] && echo "${s}ACC/${s}SUB"",
+            "        [ -d \"${s}ACC/${s}SUB\" ] && echo \"${s}ACC/${s}SUB\"",
             "      done",
             "    done",
             "  fi",
-            "  for EXTRA in "${s}U/Android/data/com.tencent.mm/files/Download" "${s}U/Android/data/com.tencent.mm/files/attachment" "${s}U/Android/data/com.tencent.mm/files/WeiXin" "${s}U/Android/data/com.tencent.mm/files/xfile" "${s}U/Download/WeiXin" "${s}U/Documents/WeiXin" "${s}U/Tencent/MicroMsg/Download" "${s}U/Android/data/com.tencent.mobileqq/Tencent/QQfile_recv" "${s}U/Android/data/com.tencent.mobileqq/files/QQfile_recv" "${s}U/Android/data/com.tencent.tim/Tencent/TIMfile_recv" "${s}U/Android/data/com.alibaba.android.rimet/files/Download" "${s}U/Android/data/com.ss.android.lark/files/Download"; do",
-            "    [ -d "${s}EXTRA" ] && echo "${s}EXTRA"",
+            "  for EXTRA in \"${s}U/Android/data/com.tencent.mm/files/Download\" \"${s}U/Android/data/com.tencent.mm/files/attachment\" \"${s}U/Android/data/com.tencent.mm/files/WeiXin\" \"${s}U/Android/data/com.tencent.mm/files/xfile\" \"${s}U/Download/WeiXin\" \"${s}U/Documents/WeiXin\" \"${s}U/Tencent/MicroMsg/Download\" \"${s}U/Android/data/com.tencent.mobileqq/Tencent/QQfile_recv\" \"${s}U/Android/data/com.tencent.mobileqq/files/QQfile_recv\" \"${s}U/Android/data/com.tencent.tim/Tencent/TIMfile_recv\" \"${s}U/Android/data/com.alibaba.android.rimet/files/Download\" \"${s}U/Android/data/com.ss.android.lark/files/Download\"; do",
+            "    [ -d \"${s}EXTRA\" ] && echo \"${s}EXTRA\"",
             "  done",
             "done"
         ).joinToString("\n")
@@ -443,9 +443,9 @@ object ShizukuPrivateDirBridge {
             "DIRS=${s}(",
             discoverScript,
             ")",
-            "echo "${s}DIRS" | while IFS= read -r D; do",
-            "  [ -n "${s}D" ] && [ -d "${s}D" ] || continue",
-            "  find "${s}D" -maxdepth 4 -type f -exec stat -c '%Z|%Y|%s|%n' {} + 2>/dev/null",
+            "echo \"${s}DIRS\" | while IFS= read -r D; do",
+            "  [ -n \"${s}D\" ] && [ -d \"${s}D\" ] || continue",
+            "  find \"${s}D\" -maxdepth 4 -type f -exec stat -c '%Z|%Y|%s|%n' {} + 2>/dev/null",
             "done"
         ).joinToString("\n")
         val raw = runShizukuShell(fullScript)
