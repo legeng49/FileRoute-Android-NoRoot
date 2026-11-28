@@ -9,6 +9,7 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.system.Os
 import android.webkit.MimeTypeMap
 import app.fileroute.data.ChannelMode
 import app.fileroute.data.DefaultRuleRepository
@@ -25,24 +26,591 @@ import java.io.FileOutputStream
 import java.net.URLDecoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 object DownloadDiscoveryEngine {
 
     private val IGNORED_EXTENSIONS = setOf("tmp", "crdownload", "part", "download", "pending", "bak")
+    private val MEDIA_SCAN_SKIP_DIRS = setOf(
+        "cache", "xweb", "image2", "avatar", "sns", "voice2", "wallet",
+        "webview", "appbrand", "xlog", "crash", "lib", "dex", "oat", "shader"
+    )
     private val shizukuStabilityMap = ConcurrentHashMap<String, Pair<Long, Long>>()
     private val shizukuKnownSizes = ConcurrentHashMap<String, Long>()
     private val shizukuBaselineReady = AtomicBoolean(false)
 
+    data class WeChatTraceReport(
+        val foundCount: Int,
+        val shizukuHits: Int,
+        val publicAndMediaHits: Int,
+        val latestFileName: String,
+        val latestFilePath: String,
+        val serviceRunning: Boolean,
+        val shizukuStatus: String,
+        val guidance: String
+    )
+
+    data class WeChatAssistProbeResult(
+        val hasFileReadPermission: Boolean,
+        val matchedCount: Int,
+        val mediaStoreDataHits: Int,
+        val priorityPathHits: Int,
+        val latestFileName: String,
+        val latestFilePath: String,
+        val summary: String
+    )
+
+    data class MediaScanRebuildResult(
+        val scannedPathsCount: Int,
+        val registeredUriCount: Int,
+        val capturedNewFilesCount: Int,
+        val usedShizukuAssist: Boolean,
+        val latestFileName: String,
+        val summary: String
+    )
+
+    private data class AssistCandidate(
+        val path: String,
+        val name: String,
+        val size: Long,
+        val tsMs: Long,
+        val priorityDownload: Boolean,
+        val fromMediaStoreData: Boolean
+    )
+
+    private val WECHAT_ASSIST_DATA_PATTERNS = listOf(
+        "%Android/data/com.tencent.mm/MicroMsg/Download%",
+        "%Android/data/com.tencent.mm/MicroMsg/%/Download%",
+        "%Android/data/com.tencent.mm/MicroMsg/%/download%",
+        "%Android/data/com.tencent.mm/MicroMsg/%/attachment%",
+        "%com.tencent.mm/MicroMsg%",
+        "%tencent/MicroMsg/Download%",
+        "%Tencent/MicroMsg/Download%",
+        "%Download/WeiXin%",
+        "%Download/微信%",
+        "%Documents/WeiXin%"
+    )
+
+    /**
+     * 微信专属辅助探测模式核心引擎：
+     * 1. 先校验系统「文件读取权限（所有文件访问）」是否已授予；未授权时直接返回权限引导结果。
+     * 2. 通过 MediaStore 的 DATA 字段（_data LIKE ...）构造精确 SQL 条件，优先匹配
+     *    Android/data/com.tencent.mm/MicroMsg/Download 等微信关键路径下最近 windowMinutes（默认 5 分钟）内创建的文件。
+     * 3. 结合物理路径 Os.lstat ctime 与可选 Shizuku 通道兜底，命中后立即推入待归位队列并按需弹窗。
+     */
+    fun probeWeChatAssistMode(
+        context: Context,
+        windowMinutes: Int = 5,
+        notifyUser: Boolean = false
+    ): WeChatAssistProbeResult {
+        RuntimeStateStore.ensureInit(context)
+        if (!hasAllFilesAccess()) {
+            val msg = "尚未授予系统「文件读取权限（所有文件访问）」，请先完成授权后再启用微信专属辅助探测。"
+            RuntimeStateStore.recordWeChatAssistResult(0, msg)
+            return WeChatAssistProbeResult(
+                hasFileReadPermission = false,
+                matchedCount = 0,
+                mediaStoreDataHits = 0,
+                priorityPathHits = 0,
+                latestFileName = "",
+                latestFilePath = "",
+                summary = msg
+            )
+        }
+
+        val now = System.currentTimeMillis()
+        val cutoffMillis = now - windowMinutes * 60_000L
+        val cutoffSec = cutoffMillis / 1000L
+
+        val candidates = linkedMapOf<String, AssistCandidate>()
+        val probeUris = buildList {
+            add(MediaStore.Files.getContentUri("external"))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(MediaStore.Downloads.EXTERNAL_CONTENT_URI)
+            }
+        }
+        val projection = arrayOf(
+            MediaStore.MediaColumns.DATA,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.DATE_ADDED,
+            MediaStore.MediaColumns.DATE_MODIFIED
+        )
+
+        val likeClause = WECHAT_ASSIST_DATA_PATTERNS.joinToString(" OR ") {
+            "${MediaStore.MediaColumns.DATA} LIKE ?"
+        }
+        val selection = "($likeClause) AND (${MediaStore.MediaColumns.DATE_ADDED} >= ? OR ${MediaStore.MediaColumns.DATE_MODIFIED} >= ?)"
+        val selectionArgs = (WECHAT_ASSIST_DATA_PATTERNS + listOf(cutoffSec.toString(), cutoffSec.toString())).toTypedArray()
+        val sortOrder = "${MediaStore.MediaColumns.DATE_ADDED} DESC"
+
+        for (uri in probeUris) {
+            runCatching {
+                context.contentResolver.query(uri, projection, selection, selectionArgs, sortOrder)?.use { cursor ->
+                    val dataIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                    val nameIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    val addIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED)
+                    val modIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                    var count = 0
+                    while (cursor.moveToNext() && count < 80) {
+                        val rawPath = if (dataIdx >= 0) cursor.getString(dataIdx) else null
+                        if (rawPath.isNullOrBlank()) continue
+                        if (isInsideManagedTargetArchive(rawPath)) continue
+                        val file = File(rawPath)
+                        val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)
+                            ?.takeIf { it.isNotBlank() } ?: file.name
+                        if (name.startsWith(".") || name.startsWith(".pending-")) continue
+                        val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                        if (ext in IGNORED_EXTENSIONS) continue
+                        val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else runCatching { file.length() }.getOrDefault(0L)
+                        if (size <= 0L) continue
+                        val addedMs = (if (addIdx >= 0) cursor.getLong(addIdx) else 0L) * 1000L
+                        val modMs = (if (modIdx >= 0) cursor.getLong(modIdx) else 0L) * 1000L
+                        val tsMs = maxOf(addedMs, modMs, runCatching { getEffectiveTimestampMs(file) }.getOrDefault(0L))
+                        val lower = rawPath.lowercase(Locale.ROOT)
+                        val isPriority = lower.contains("android/data/com.tencent.mm/micromsg/download") ||
+                            lower.contains("micromsg/download")
+                        candidates.putIfAbsent(
+                            rawPath,
+                            AssistCandidate(
+                                path = rawPath,
+                                name = name,
+                                size = size,
+                                tsMs = tsMs,
+                                priorityDownload = isPriority,
+                                fromMediaStoreData = true
+                            )
+                        )
+                        count++
+                    }
+                }
+            }
+        }
+
+        // 补充直接探测关键路径中近 5 分钟刚创建但尚未写入 MediaStore 索引的文件
+        val extRoot = Environment.getExternalStorageDirectory().absolutePath
+        val directKeyDirs = listOf(
+            "$extRoot/Android/data/com.tencent.mm/MicroMsg/Download",
+            "$extRoot/tencent/MicroMsg/Download",
+            "$extRoot/Tencent/MicroMsg/Download",
+            "$extRoot/Download/WeiXin",
+            "$extRoot/Download/微信",
+            "$extRoot/Documents/WeiXin"
+        )
+        val directMap = linkedMapOf<String, Pair<File, String?>>()
+        directKeyDirs.forEach { dirPath ->
+            val dir = File(dirPath)
+            if (dir.exists() && dir.isDirectory && dir.canRead()) {
+                walkRecentFiles(dir, cutoffMillis, depth = 0, maxDepth = 2, out = directMap)
+            }
+        }
+        for ((absPath, pair) in directMap) {
+            val file = pair.first
+            if (!isEligibleFile(file) || isInsideManagedTargetArchive(absPath)) continue
+            val tsMs = getEffectiveTimestampMs(file)
+            if (tsMs < cutoffMillis) continue
+            val lower = absPath.lowercase(Locale.ROOT)
+            candidates.putIfAbsent(
+                absPath,
+                AssistCandidate(
+                    path = absPath,
+                    name = file.name,
+                    size = file.length(),
+                    tsMs = tsMs,
+                    priorityDownload = lower.contains("micromsg/download"),
+                    fromMediaStoreData = false
+                )
+            )
+        }
+
+        // 若 Shizuku 已就绪，同步纳入近 5 分钟内 Android/data/com.tencent.mm 私有目录的新建文件
+        if (RuntimeStateStore.shizukuEnabled && ShizukuPrivateDirBridge.isReady()) {
+            val shzEntries = ShizukuPrivateDirBridge.scanPrivateChatDirs(context, cutoffMillis)
+            for (e in shzEntries) {
+                if (e.path.isBlank() || e.size <= 0L || isInsideManagedTargetArchive(e.path)) continue
+                val lower = e.path.lowercase(Locale.ROOT)
+                if (!lower.contains("com.tencent.mm") && !lower.contains("micromsg") && !lower.contains("weixin")) continue
+                candidates.putIfAbsent(
+                    e.path,
+                    AssistCandidate(
+                        path = e.path,
+                        name = e.name,
+                        size = e.size,
+                        tsMs = e.lastModified,
+                        priorityDownload = lower.contains("micromsg/download"),
+                        fromMediaStoreData = false
+                    )
+                )
+            }
+        }
+
+        // 优先级排序：Android/data/com.tencent.mm/MicroMsg/Download 优先，其次按最新落盘时间倒序
+        val ordered = candidates.values.sortedWith(
+            compareByDescending<AssistCandidate> { it.priorityDownload }.thenByDescending { it.tsMs }
+        )
+
+        val wechatRule = RuntimeStateStore.rules.firstOrNull {
+            it.enabled && it.packageName.equals("com.tencent.mm", ignoreCase = true)
+        }
+        var mediaHits = 0
+        var priorityHits = 0
+
+        for (c in ordered) {
+            if (c.fromMediaStoreData) mediaHits++
+            if (c.priorityDownload) priorityHits++
+            val (targetDir, matchedLabel) = DefaultRuleRepository.resolveTargetDir(
+                wechatRule,
+                c.name,
+                RuntimeStateStore.smartClassifyEnabled,
+                RuntimeStateStore.smartGroupByApp
+            )
+            val item = DetectedDownloadItem(
+                id = "wx_assist_${c.path.hashCode()}_${c.tsMs}",
+                ruleId = wechatRule?.id ?: "wechat_assist",
+                appName = "微信（专属辅助探测）",
+                fileName = c.name,
+                sourcePath = c.path,
+                fileSizeBytes = c.size,
+                suggestedTargetDir = targetDir,
+                matchedLabel = matchedLabel ?: "MediaStore DATA 近 ${windowMinutes} 分钟精准匹配",
+                detectedAtText = DefaultRuleRepository.nowTimeText()
+            )
+            RuntimeStateStore.addOrUpdatePending(item)
+
+            val dedupKey = "${c.path}|${c.size}|${c.tsMs}"
+            if (notifyUser && !RuntimeStateStore.isAlreadyHandled(context, dedupKey)) {
+                RuntimeStateStore.markHandled(context, dedupKey)
+                NotificationHelper.postNewFileHeadsUp(
+                    context = context,
+                    appName = "微信（专属辅助探测）",
+                    file = File(c.path),
+                    suggestedDir = targetDir,
+                    autoPopupIfAllowed = true
+                )
+            }
+        }
+
+        val newest = ordered.firstOrNull()
+        val summary = if (ordered.isNotEmpty()) {
+            "近 ${windowMinutes} 分钟精准命中 ${ordered.size} 个微信文件（MediaStore DATA 命中 $mediaHits · MicroMsg/Download 高优 $priorityHits · 最新：${newest?.name ?: ""}）"
+        } else {
+            "权限已就绪，近 ${windowMinutes} 分钟内在 MediaStore DATA 关键路径（Android/data/com.tencent.mm/MicroMsg/Download 等）暂未发现新建微信文件。"
+        }
+        RuntimeStateStore.recordWeChatAssistResult(ordered.size, summary)
+        if (ordered.isNotEmpty() || !notifyUser) {
+            RuntimeStateStore.appendLog("微信专属辅助探测：$summary")
+        }
+        return WeChatAssistProbeResult(
+            hasFileReadPermission = true,
+            matchedCount = ordered.size,
+            mediaStoreDataHits = mediaHits,
+            priorityPathHits = priorityHits,
+            latestFileName = newest?.name.orEmpty(),
+            latestFilePath = newest?.path.orEmpty(),
+            summary = summary
+        )
+    }
+
+    private fun collectRecursiveFilesForMediaScan(
+        dir: File,
+        depth: Int,
+        maxDepth: Int,
+        maxFiles: Int,
+        out: MutableList<File>
+    ) {
+        if (depth > maxDepth || out.size >= maxFiles) return
+        val children = runCatching { dir.listFiles() }.getOrNull() ?: return
+        for (child in children) {
+            if (out.size >= maxFiles) break
+            val name = child.name
+            if (name.startsWith(".")) continue
+            if (child.isDirectory) {
+                if (name.lowercase(Locale.ROOT) in MEDIA_SCAN_SKIP_DIRS) continue
+                collectRecursiveFilesForMediaScan(child, depth + 1, maxDepth, maxFiles, out)
+            } else if (child.isFile && child.length() > 0L) {
+                val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                if (ext !in IGNORED_EXTENSIONS) {
+                    out.add(child)
+                }
+            }
+        }
+    }
+
+    /**
+     * 媒体扫描强制重建：
+     * 递归遍历 /sdcard/Android/data/com.tencent.mm/（受 Android 11+ 分区存储限制时自动联动 Shizuku 枚举），
+     * 调用 Android MediaScannerConnection.scanFile() 强迫系统将下载的新文件注册到 MediaStore，
+     * 扫描完成后立即触发微信专属探测与当前监听逻辑捕捉新文件。
+     */
+    fun forceRebuildWeChatMediaIndex(context: Context): MediaScanRebuildResult {
+        RuntimeStateStore.ensureInit(context)
+        val extRoot = Environment.getExternalStorageDirectory().absolutePath
+        val wechatRootCanonical = "$extRoot/Android/data/com.tencent.mm"
+        val wechatRootAlias = "/sdcard/Android/data/com.tencent.mm"
+
+        val collectedFiles = mutableListOf<File>()
+        val rootDirsToWalk = linkedSetOf(
+            wechatRootCanonical,
+            "$wechatRootCanonical/MicroMsg/Download",
+            "$wechatRootCanonical/MicroMsg/WeiXin",
+            "$extRoot/tencent/MicroMsg/Download",
+            "$extRoot/Download/WeiXin"
+        )
+        for (dirPath in rootDirsToWalk) {
+            val dir = File(dirPath)
+            if (dir.exists() && dir.isDirectory && dir.canRead()) {
+                collectRecursiveFilesForMediaScan(dir, depth = 0, maxDepth = 5, maxFiles = 400, out = collectedFiles)
+            }
+        }
+
+        val orderedPathMap = linkedMapOf<String, Long>()
+        collectedFiles
+            .sortedByDescending { getEffectiveTimestampMs(it) }
+            .take(360)
+            .forEach { file ->
+                orderedPathMap.putIfAbsent(file.absolutePath, getEffectiveTimestampMs(file))
+            }
+
+        var usedShizuku = false
+        if (RuntimeStateStore.shizukuEnabled && ShizukuPrivateDirBridge.isReady()) {
+            val shzCutoff = System.currentTimeMillis() - 7L * 24L * 3600_000L
+            val shzFiles = ShizukuPrivateDirBridge.scanPrivateChatDirs(context, shzCutoff)
+            for (entry in shzFiles) {
+                if (entry.path.isBlank() || entry.size <= 0L) continue
+                val lower = entry.path.lowercase(Locale.ROOT)
+                if (!lower.contains("com.tencent.mm") && !lower.contains("micromsg") && !lower.contains("weixin")) continue
+                if (orderedPathMap.putIfAbsent(entry.path, entry.lastModified) == null) {
+                    usedShizuku = true
+                }
+            }
+        }
+
+        val scanPaths = linkedSetOf<String>()
+        scanPaths.add(wechatRootCanonical)
+        if (wechatRootAlias != wechatRootCanonical) {
+            scanPaths.add(wechatRootAlias)
+        }
+        scanPaths.add("$wechatRootCanonical/MicroMsg/Download")
+        orderedPathMap.entries
+            .sortedByDescending { it.value }
+            .take(360)
+            .forEach { scanPaths.add(it.key) }
+
+        val pathsArray = scanPaths.toTypedArray()
+        val mimeTypesArray = Array<String?>(pathsArray.size) { idx ->
+            val p = pathsArray[idx]
+            val f = File(p)
+            if (f.isDirectory || !p.substringAfterLast('/').contains('.')) {
+                null
+            } else {
+                val ext = p.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            }
+        }
+
+        val registeredCount = AtomicInteger(0)
+        val latch = CountDownLatch(pathsArray.size)
+        runCatching {
+            MediaScannerConnection.scanFile(
+                context.applicationContext,
+                pathsArray,
+                mimeTypesArray
+            ) { _, uri ->
+                if (uri != null) {
+                    registeredCount.incrementAndGet()
+                }
+                latch.countDown()
+            }
+            latch.await(10L, TimeUnit.SECONDS)
+        }
+
+        // 强制重建后立即唤醒微信 5 分钟精准探测与常规监听扫描，立刻捕捉刚注册进 MediaStore 的新文件
+        val assistRes = probeWeChatAssistMode(context, windowMinutes = 5, notifyUser = true)
+        scanAndProcessRecent(context, notifyUser = true)
+
+        val registered = registeredCount.get()
+        val shzNote = if (usedShizuku) "（含 Shizuku 枚举路径）" else ""
+        val summary = buildString {
+            append("媒体扫描强制重建完成：已向 MediaScannerConnection 递归提交 ${pathsArray.size} 个路径$shzNote，")
+            append("系统成功注册 MediaStore 索引 $registered 项")
+            if (assistRes.matchedCount > 0) {
+                append("，当前监听已捕获 ${assistRes.matchedCount} 个近 5 分钟微信文件（最新：${assistRes.latestFileName}）。")
+            } else {
+                append("；暂未发现近 5 分钟新建微信文件，请在微信内重新下载后再次点击。")
+            }
+        }
+        RuntimeStateStore.recordMediaScanRebuildResult(registered, summary)
+        RuntimeStateStore.appendLog(summary)
+        return MediaScanRebuildResult(
+            scannedPathsCount = pathsArray.size,
+            registeredUriCount = registered,
+            capturedNewFilesCount = assistRes.matchedCount,
+            usedShizukuAssist = usedShizuku,
+            latestFileName = assistRes.latestFileName,
+            summary = summary
+        )
+    }
+
+    /**
+     * 读取文件真实落盘时间：取 mtime 与内核 Os.lstat ctime 的最大值。
+     * 解决微信保存文件时保留发送方旧的修改时间（mtime）导致被近期窗口过滤掉的问题！
+     */
+    fun getEffectiveTimestampMs(file: File): Long {
+        val mtime = runCatching { file.lastModified() }.getOrDefault(0L)
+        val ctime = runCatching {
+            val st = Os.lstat(file.absolutePath)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                st.st_ctim.tv_sec * 1000L + st.st_ctim.tv_nsec / 1_000_000L
+            } else {
+                st.st_ctime * 1000L
+            }
+        }.getOrDefault(mtime)
+        return maxOf(mtime, ctime)
+    }
+
+    /**
+     * 一键追踪刚刚下载的微信文件（30 分钟全盘 + 私有目录雷达）：
+     * 无视历史已处理去重，合并 Shizuku 私有目录 + MediaStore DATE_ADDED + 公共微信目录 + SAF，
+     * 把捕获到的微信文件立即加入首页待归位队列，并返回实机根因诊断报告！
+     */
+    fun traceRecentWeChatDownloads(context: Context): WeChatTraceReport {
+        RuntimeStateStore.ensureInit(context)
+        val cutoffMillis = System.currentTimeMillis() - 30 * 60_000L
+        val foundMap = linkedMapOf<String, Pair<File, String?>>()
+        queryMediaStoreRecent(context, cutoffMillis, foundMap)
+        val extRoot = Environment.getExternalStorageDirectory().absolutePath
+        val wechatPublicDirs = listOf(
+            "$extRoot/Download/WeiXin",
+            "$extRoot/Download/微信",
+            "$extRoot/Download/WeChat",
+            "$extRoot/Download",
+            "$extRoot/Documents/WeiXin",
+            "$extRoot/Pictures/WeiXin",
+            "$extRoot/Movies/WeiXin",
+            "$extRoot/DCIM/WeiXin",
+            "$extRoot/tencent/MicroMsg/Download",
+            "$extRoot/tencent/MicroMsg/download",
+            "$extRoot/Tencent/MicroMsg/Download",
+            "$extRoot/Android/data/com.tencent.mm/MicroMsg/Download"
+        )
+        wechatPublicDirs.forEach { p ->
+            val d = File(p)
+            if (d.exists() && d.isDirectory && d.canRead()) {
+                walkRecentFiles(d, cutoffMillis, depth = 0, maxDepth = 3, out = foundMap)
+            }
+        }
+
+        var publicHits = 0
+        var latestName = ""
+        var latestPath = ""
+        var latestTs = 0L
+
+        for ((absPath, pair) in foundMap) {
+            val (file, ownerPkg) = pair
+            if (!isEligibleFile(file) || isInsideManagedTargetArchive(absPath)) continue
+            val lower = absPath.lowercase(Locale.ROOT)
+            val isWeChat = ownerPkg.equals("com.tencent.mm", ignoreCase = true) ||
+                lower.contains("weixin") || lower.contains("wechat") ||
+                lower.contains("微信") || lower.contains("micromsg") ||
+                lower.contains("/download/")
+            if (!isWeChat) continue
+            val ts = getEffectiveTimestampMs(file)
+            if (ts >= latestTs) {
+                latestTs = ts
+                latestName = file.name
+                latestPath = absPath
+            }
+            val matchedRule = DefaultRuleRepository.matchRuleForFile(RuntimeStateStore.rules, absPath, ownerPkg)
+            val appName = if (lower.contains("weixin") || lower.contains("wechat") || lower.contains("微信") || lower.contains("micromsg") || ownerPkg == "com.tencent.mm") {
+                "微信（实时追踪）"
+            } else {
+                DefaultRuleRepository.inferAppLabel(absPath, ownerPkg, matchedRule)
+            }
+            val (targetDir, matchedLabel) = DefaultRuleRepository.resolveTargetDir(
+                matchedRule,
+                file.name,
+                RuntimeStateStore.smartClassifyEnabled,
+                RuntimeStateStore.smartGroupByApp
+            )
+            RuntimeStateStore.addOrUpdatePending(
+                DetectedDownloadItem(
+                    id = "trace_${absPath.hashCode()}_$ts",
+                    ruleId = matchedRule?.id ?: "wechat_trace",
+                    appName = appName,
+                    fileName = file.name,
+                    sourcePath = absPath,
+                    fileSizeBytes = file.length(),
+                    suggestedTargetDir = targetDir,
+                    matchedLabel = matchedLabel ?: "微信实时追踪",
+                    detectedAtText = DefaultRuleRepository.nowTimeText()
+                )
+            )
+            publicHits++
+        }
+
+        var shizukuHits = 0
+        if (RuntimeStateStore.shizukuEnabled && ShizukuPrivateDirBridge.isReady()) {
+            val shzEntries = ShizukuPrivateDirBridge.scanPrivateChatDirs(context, cutoffMillis)
+            for (e in shzEntries) {
+                if (e.path.isBlank() || e.size <= 0L || isInsideManagedTargetArchive(e.path)) continue
+                if (e.lastModified >= latestTs) {
+                    latestTs = e.lastModified
+                    latestName = e.name
+                    latestPath = e.path
+                }
+                val shizukuRoot = NativeDirectoryPicker.normalizeCanonicalPath(RuntimeStateStore.shizukuTargetDir)
+                RuntimeStateStore.addOrUpdatePending(
+                    DetectedDownloadItem(
+                        id = "trace_shz_${e.path.hashCode()}_${e.lastModified}",
+                        ruleId = "shizuku_wechat_trace",
+                        appName = "微信（Shizuku 私有目录）",
+                        fileName = e.name,
+                        sourcePath = e.path,
+                        fileSizeBytes = e.size,
+                        suggestedTargetDir = shizukuRoot,
+                        matchedLabel = "Shizuku 微信实时追踪",
+                        detectedAtText = DefaultRuleRepository.nowTimeText()
+                    )
+                )
+                shizukuHits++
+            }
+        }
+
+        val total = publicHits + shizukuHits
+        val svcAlive = app.fileroute.service.DownloadMonitorService.isServiceRunning
+        val shzDiag = "${ShizukuPrivateDirBridge.engineSummary()} · ${ShizukuPrivateDirBridge.lastScanDiagnostic}"
+        val guidance = when {
+            total > 0 -> "已捕获 $total 个近期文件（最新：$latestName），已置顶到下方待归位队列，点击即可选择保存目录！"
+            !hasAllFilesAccess() -> "未开启系统「所有文件访问权限」，导致公共目录与 MediaStore 均无法读取。"
+            !ShizukuPrivateDirBridge.isReady() -> "微信 8.0 聊天内仅点击预览的文件默认只存放在受 Android 沙盒隔离的私有目录。请：1) 在微信打开文件后点右上角「⋯ → 用其他应用打开 → 归位」或「保存到手机」（秒级捕获）；2) 或激活并授权 Shizuku 以自动读取 Android/data/com.tencent.mm。"
+            else -> "Shizuku 已运行但近 30 分钟微信私有目录无新文件落盘（新版微信聊天内仅在线预览可能只写加密缓存）。请在微信文件预览页点右上角「⋯ → 用其他应用打开 → 归位」或「保存到手机」，归位将立即捕获并弹出目录选择器！"
+        }
+        RuntimeStateStore.appendLog("微信实时追踪：公共/MediaStore=$publicHits，Shizuku=$shizukuHits，服务运行=$svcAlive")
+        return WeChatTraceReport(
+            foundCount = total,
+            shizukuHits = shizukuHits,
+            publicAndMediaHits = publicHits,
+            latestFileName = latestName,
+            latestFilePath = latestPath,
+            serviceRunning = svcAlive,
+            shizukuStatus = shzDiag,
+            guidance = guidance
+        )
+    }
+
     /**
      * 建立微信/QQ 私有目录文件基线快照：
-     * 记录启动前已经存在的文件路径与体积（但自动放行最近 3 分钟内刚点击下载的新文件！），
+     * 记录启动前已经存在的文件路径与体积（自动放行最近 5 分钟内刚点击下载的新文件！），
      * 结合内核 Os.lstat ctime 与 UID 2000 FileObserver，即使微信保留了发送方旧的 mtime 时间戳，也能秒级捕获！
      */
     fun seedShizukuBaseline(context: Context): Int {
         if (!RuntimeStateStore.shizukuEnabled || !ShizukuPrivateDirBridge.isReady()) return 0
         val entries = ShizukuPrivateDirBridge.scanPrivateChatDirs(context, 0L)
-        val recentGraceCutoff = System.currentTimeMillis() - 180_000L
+        val recentGraceCutoff = System.currentTimeMillis() - 300_000L
         var seeded = 0
         for (e in entries) {
             if (e.path.isNotBlank() && e.size > 0L && !e.fromLiveEvent && e.lastModified < recentGraceCutoff) {
@@ -314,11 +882,19 @@ object DownloadDiscoveryEngine {
             val extRoot = Environment.getExternalStorageDirectory().absolutePath
             rootsToScan.add("$extRoot/Download")
             rootsToScan.add("$extRoot/Downloads")
+            rootsToScan.add("$extRoot/Download/WeiXin")
+            rootsToScan.add("$extRoot/Download/微信")
+            rootsToScan.add("$extRoot/Download/WeChat")
             rootsToScan.add("$extRoot/Pictures/WeiXin")
             rootsToScan.add("$extRoot/Pictures/QQ")
+            rootsToScan.add("$extRoot/Movies/WeiXin")
+            rootsToScan.add("$extRoot/DCIM/WeiXin")
             rootsToScan.add("$extRoot/Documents/WeiXin")
             rootsToScan.add("$extRoot/Documents/QQ")
+            rootsToScan.add("$extRoot/tencent/MicroMsg/Download")
+            rootsToScan.add("$extRoot/tencent/MicroMsg/download")
             rootsToScan.add("$extRoot/Tencent/MicroMsg/Download")
+            rootsToScan.add("$extRoot/tencent/QQfile_recv")
             rootsToScan.add("$extRoot/Tencent/QQfile_recv")
             // 部分平板 / ROM 允许直接读取的聊天目录（如被系统隔离则自动跳过，不会报错）
             rootsToScan.add("$extRoot/Android/data/com.tencent.mm/MicroMsg/Download")
@@ -345,6 +921,16 @@ object DownloadDiscoveryEngine {
             includeAlreadyHandledInPending = includeAlreadyHandledInPending,
             skipStabilityDebounce = !notifyUser
         )
+        if (RuntimeStateStore.wechatAssistProbeEnabled) {
+            val assistRes = probeWeChatAssistMode(
+                context = context,
+                windowMinutes = 5,
+                notifyUser = notifyUser
+            )
+            if (assistRes.matchedCount > 0 && !notifyUser) {
+                newlyHandledCount += assistRes.matchedCount
+            }
+        }
         for ((absPath, pair) in foundMap) {
             val (file, ownerPkg) = pair
             if (!isEligibleFile(file)) continue
@@ -448,11 +1034,11 @@ object DownloadDiscoveryEngine {
     ): Int {
         if (!RuntimeStateStore.shizukuEnabled || !ShizukuPrivateDirBridge.isReady()) return 0
 
-        // 实时巡检若尚未初始化基线，先建立快照（放行最近 3 分钟内刚点击下载的新文件）
+        // 实时巡检若尚未初始化基线，先建立快照（放行最近 5 分钟内刚点击下载的新文件）
         val isLiveDiffPoll = notifyUser && !skipStabilityDebounce
         if (isLiveDiffPoll && !shizukuBaselineReady.get()) {
             val initialEntries = ShizukuPrivateDirBridge.scanPrivateChatDirs(context, 0L)
-            val recentThreshold = System.currentTimeMillis() - 180_000L
+            val recentThreshold = System.currentTimeMillis() - 300_000L
             for (e in initialEntries) {
                 if (e.path.isNotBlank() && e.size > 0L && !e.fromLiveEvent && e.lastModified < recentThreshold) {
                     shizukuKnownSizes[e.path] = e.size
@@ -746,10 +1332,13 @@ object DownloadDiscoveryEngine {
             uris.add(MediaStore.Downloads.EXTERNAL_CONTENT_URI)
         }
         uris.add(MediaStore.Files.getContentUri("external"))
+        uris.add(MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+        uris.add(MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
 
         val projection = buildList {
             add(MediaStore.MediaColumns.DISPLAY_NAME)
             add(MediaStore.MediaColumns.DATA)
+            add(MediaStore.MediaColumns.DATE_ADDED)
             add(MediaStore.MediaColumns.DATE_MODIFIED)
             add(MediaStore.MediaColumns.SIZE)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -758,9 +1347,10 @@ object DownloadDiscoveryEngine {
             }
         }.toTypedArray()
 
-        val selection = "${MediaStore.MediaColumns.DATE_MODIFIED} >= ?"
-        val selectionArgs = arrayOf(cutoffSec.toString())
-        val sortOrder = "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+        // 同时匹配 DATE_ADDED 与 DATE_MODIFIED：微信保存文件常保留发送方旧的 mtime，唯有 DATE_ADDED 才是真实入库时间！
+        val selection = "${MediaStore.MediaColumns.DATE_ADDED} >= ? OR ${MediaStore.MediaColumns.DATE_MODIFIED} >= ?"
+        val selectionArgs = arrayOf(cutoffSec.toString(), cutoffSec.toString())
+        val sortOrder = "${MediaStore.MediaColumns.DATE_ADDED} DESC"
 
         for (uri in uris) {
             runCatching {
@@ -775,7 +1365,7 @@ object DownloadDiscoveryEngine {
                     } else -1
 
                     var count = 0
-                    while (cursor.moveToNext() && count < 40) {
+                    while (cursor.moveToNext() && count < 100) {
                         val rawPath = if (dataIdx >= 0) cursor.getString(dataIdx) else null
                         val relPath = if (relIdx >= 0) cursor.getString(relIdx) else null
                         val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
@@ -820,6 +1410,8 @@ object DownloadDiscoveryEngine {
                             lower.contains("/documents/") ||
                             lower.contains("weixin") ||
                             lower.contains("wechat") ||
+                            lower.contains("微信") ||
+                            lower.contains("micromsg") ||
                             lower.contains("/qq") ||
                             lower.contains("qqfile") ||
                             lower.contains("dingtalk") ||
@@ -854,7 +1446,7 @@ object DownloadDiscoveryEngine {
                 val n = child.name
                 if (n == "安装包" || n == "压缩包" || n == "浏览器整理") continue
                 walkRecentFiles(child, cutoffMillis, depth + 1, maxDepth, out)
-            } else if (child.isFile && child.lastModified() >= cutoffMillis) {
+            } else if (child.isFile && getEffectiveTimestampMs(child) >= cutoffMillis) {
                 out.putIfAbsent(child.absolutePath, child to null)
             }
         }

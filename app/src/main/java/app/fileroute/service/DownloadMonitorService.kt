@@ -17,8 +17,13 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.MediaStore
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import app.fileroute.data.ChannelMode
+import app.fileroute.data.DefaultRuleRepository
 import app.fileroute.data.RouteAction
 import app.fileroute.data.RuntimeStateStore
 import app.fileroute.shizuku.ShizukuPrivateDirBridge
@@ -30,10 +35,10 @@ import java.util.concurrent.Executors
 
 /**
  * 实时守护前台服务（Android 17 / API 37 适配 · 免 Root · 可选 Shizuku + 应用隔离目录模拟监听）
- * 1. 同时挂载 Download 及所有子目录 FileObserver + MediaStore ContentObserver 变体（Files/Downloads/Images/Video）
+ * 1. 同时挂载 Download 及所有微信/QQ 公共子目录 FileObserver + MediaStore ContentObserver 变体（Files/Downloads/Images/Video）
  * 2. 若开启「针对应用隔离目录的模拟监听方案」，动态注册应用数据变化广播接收器捕捉微信/QQ 内部下载事件
  * 3. 若已开启并授权 Shizuku，自动以亮屏 1.5s / 灭屏 10s 的低功耗频率巡检微信/QQ Android/data 私有目录
- * 4. 达到 Android 15–17 dataSync 6 小时限额时自动无缝移交 WorkManager 触发器，永不崩溃
+ * 4. 每次 App 启动/更新后若 guardArmed=true 会自动拉起复活本服务，彻底避免“界面显示运行中但服务已停”假象
  */
 class DownloadMonitorService : Service() {
 
@@ -45,10 +50,41 @@ class DownloadMonitorService : Service() {
         const val POWER_MODE = "EVENT_TRIGGERED_WORKMANAGER"
         const val EVENT_DEBOUNCE_MS = 900L
 
+        var isServiceRunning by mutableStateOf(false)
+            private set
+        var pollCount by mutableIntStateOf(0)
+            private set
+        var lastPollTimeText by mutableStateOf("尚未巡检")
+            private set
+
+        /**
+         * 覆盖安装更新 APK 或被系统回收后台后，若用户已开启守护则自动复活前台监听服务。
+         */
+        fun ensureStartedIfArmed(context: android.content.Context) {
+            RuntimeStateStore.ensureInit(context)
+            if (!RuntimeStateStore.guardArmed) return
+            if (!DownloadDiscoveryEngine.hasAllFilesAccess()) return
+            val needsLive = !RuntimeStateStore.useEventTriggeredMode ||
+                RuntimeStateStore.isolatedDirSimEnabled ||
+                RuntimeStateStore.wechatAssistProbeEnabled ||
+                (RuntimeStateStore.shizukuEnabled && (ShizukuPrivateDirBridge.isReady() || (ShizukuPrivateDirBridge.binderAlive && ShizukuPrivateDirBridge.permissionGranted)))
+            if (!needsLive) return
+            if (isServiceRunning) return
+            val intent = Intent(context.applicationContext, DownloadMonitorService::class.java)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.applicationContext.startForegroundService(intent)
+                } else {
+                    context.applicationContext.startService(intent)
+                }
+            }
+        }
+
         fun reloadIfRunning(context: android.content.Context) {
             if (!RuntimeStateStore.guardArmed) return
             val keepLive = (RuntimeStateStore.shizukuEnabled && ShizukuPrivateDirBridge.isReady()) ||
-                RuntimeStateStore.isolatedDirSimEnabled
+                RuntimeStateStore.isolatedDirSimEnabled ||
+                RuntimeStateStore.wechatAssistProbeEnabled
             if (RuntimeStateStore.useEventTriggeredMode && !keepLive) return
             val intent = Intent(context.applicationContext, DownloadMonitorService::class.java).apply {
                 action = ACTION_RELOAD_WATCHERS
@@ -71,6 +107,7 @@ class DownloadMonitorService : Service() {
     private var isolatedMediaObserver: ContentObserver? = null
     private var appDataBroadcastReceiver: BroadcastReceiver? = null
     private var mediaScannerFileReceiver: BroadcastReceiver? = null
+    private var pollCycleCounter = 0
 
     private val debouncedScanTask = Runnable {
         ioExecutor.execute {
@@ -82,9 +119,13 @@ class DownloadMonitorService : Service() {
         }
     }
 
-    // 自适应 Shizuku 私有目录增量巡检：防重叠执行 + 自动重连 + 亮屏 1.5 秒捕获微信新文件
+    // 自适应实时巡检：防重叠执行 + 自动重连 Shizuku + 亮屏 1.5s 捕获微信私有目录 + 每 4 轮补扫公共目录/MediaStore
     private val shizukuPollTask: Runnable = object : Runnable {
         override fun run() {
+            pollCycleCounter++
+            pollCount = pollCycleCounter
+            lastPollTimeText = DefaultRuleRepository.nowTimeText()
+
             if (RuntimeStateStore.shizukuEnabled) {
                 if (!ShizukuPrivateDirBridge.isReady()) {
                     ShizukuPrivateDirBridge.ensureReady(applicationContext)
@@ -105,6 +146,29 @@ class DownloadMonitorService : Service() {
                     }
                 }
             }
+
+            // 微信专属辅助探测模式：每 2 轮（亮屏约 3 秒）按 MediaStore DATA 字段定向扫近 5 分钟微信文件
+            if (RuntimeStateStore.wechatAssistProbeEnabled && pollCycleCounter % 2 == 0 && DownloadDiscoveryEngine.hasAllFilesAccess()) {
+                ioExecutor.execute {
+                    DownloadDiscoveryEngine.probeWeChatAssistMode(
+                        context = applicationContext,
+                        windowMinutes = 5,
+                        notifyUser = true
+                    )
+                }
+            }
+
+            // 每 4 个周期（亮屏约 6 秒）兜底补扫一次 MediaStore(DATE_ADDED) 与公共微信目录，防止个别 ROM 抑制 FileObserver
+            if (pollCycleCounter % 4 == 0 && DownloadDiscoveryEngine.hasAllFilesAccess()) {
+                ioExecutor.execute {
+                    DownloadDiscoveryEngine.scanAndProcessRecent(
+                        context = applicationContext,
+                        lookbackMinutes = 3,
+                        notifyUser = true
+                    )
+                }
+            }
+
             val pm = getSystemService(POWER_SERVICE) as? PowerManager
             val interactive = pm?.isInteractive ?: true
             val nextDelay = if (interactive) 1500L else 10000L
@@ -114,6 +178,7 @@ class DownloadMonitorService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isServiceRunning = true
         RuntimeStateStore.ensureInit(applicationContext)
         NotificationHelper.ensureChannels(applicationContext)
         ShizukuPrivateDirBridge.init(applicationContext)
@@ -133,6 +198,7 @@ class DownloadMonitorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        isServiceRunning = true
         ShizukuPrivateDirBridge.init(applicationContext)
         if (intent?.action == ACTION_RELOAD_WATCHERS) {
             startDirectoryAndMediaWatchers()
@@ -155,6 +221,27 @@ class DownloadMonitorService : Service() {
 
         val watchDirs = linkedSetOf<File>()
         val extRoot = Environment.getExternalStorageDirectory()
+        // 高优微信 / QQ 公共落盘路径必须优先挂载，绝不被 .take(20) 挤掉！
+        listOf(
+            "Download/WeiXin",
+            "Download/微信",
+            "Download/WeChat",
+            "Download/QQ",
+            "Documents/WeiXin",
+            "Documents/QQ",
+            "Pictures/WeiXin",
+            "Pictures/QQ",
+            "Movies/WeiXin",
+            "Movies/QQ",
+            "DCIM/WeiXin",
+            "tencent/MicroMsg/Download",
+            "tencent/MicroMsg/download",
+            "Tencent/MicroMsg/Download",
+            "tencent/QQfile_recv",
+            "Tencent/QQfile_recv"
+        ).forEach { rel ->
+            watchDirs.add(File(extRoot, rel))
+        }
         listOf("Download", "Downloads", "Documents").forEach { topName ->
             val root = File(extRoot, topName)
             if (root.exists() && root.isDirectory) {
@@ -164,10 +251,6 @@ class DownloadMonitorService : Service() {
                 }
             }
         }
-        watchDirs.add(File(extRoot, "Pictures/WeiXin"))
-        watchDirs.add(File(extRoot, "Pictures/QQ"))
-        watchDirs.add(File(extRoot, "Movies/WeiXin"))
-        watchDirs.add(File(extRoot, "Movies/QQ"))
 
         RuntimeStateStore.rules
             .filter { it.enabled && it.channel == ChannelMode.PUBLIC_OBSERVER && it.action != RouteAction.IGNORE }
@@ -309,6 +392,7 @@ class DownloadMonitorService : Service() {
     }
 
     override fun onDestroy() {
+        isServiceRunning = false
         mainHandler.removeCallbacks(debouncedScanTask)
         mainHandler.removeCallbacks(shizukuPollTask)
         observers.forEach { it.stopWatching() }

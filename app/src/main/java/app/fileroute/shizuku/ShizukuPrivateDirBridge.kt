@@ -85,6 +85,8 @@ object ShizukuPrivateDirBridge {
         private set
     var statusText by mutableStateOf("未检测 Shizuku")
         private set
+    var lastScanDiagnostic by mutableStateOf("尚未执行扫描")
+        private set
 
     /**
      * 双引擎就绪判定：
@@ -412,23 +414,24 @@ object ShizukuPrivateDirBridge {
         val s = '$'
         return listOf(
             "for U in /storage/emulated/0 /storage/emulated/999; do",
-            "  MM=\"${s}U/Android/data/com.tencent.mm/MicroMsg\"",
-            "  if [ -d \"${s}MM\" ]; then",
-            "    for SUB in Download WeiXin attachment attachment2; do",
-            "      [ -d \"${s}MM/${s}SUB\" ] && echo \"${s}MM/${s}SUB\"",
-            "    done",
-            "    for ACC in \"${s}MM\"/*; do",
-            "      [ -d \"${s}ACC\" ] || continue",
-            "      BASE=\"${s}{ACC##*/}\"",
-            "      case \"${s}BASE\" in",
-            "        Download|WeiXin|attachment|attachment2|image|image2|avatar|voice|voice2|video|sfs|sns|emoji|xlog|crash|fts|tmp|temp|finder|live|wallet|game|miniprogram) continue ;;",
-            "      esac",
-            "      for SUB in attachment attachment2 Download openapi openim record favorite file files; do",
-            "        [ -d \"${s}ACC/${s}SUB\" ] && echo \"${s}ACC/${s}SUB\"",
+            "  for MM in \"${s}U/Android/data/com.tencent.mm/MicroMsg\" \"${s}U/Android/data/com.tencent.mm/files/MicroMsg\"; do",
+            "    if [ -d \"${s}MM\" ]; then",
+            "      for SUB in Download download WeiXin attachment attachment2; do",
+            "        [ -d \"${s}MM/${s}SUB\" ] && echo \"${s}MM/${s}SUB\"",
             "      done",
-            "    done",
-            "  fi",
-            "  for EXTRA in \"${s}U/Android/data/com.tencent.mm/files/Download\" \"${s}U/Android/data/com.tencent.mm/files/attachment\" \"${s}U/Android/data/com.tencent.mm/files/WeiXin\" \"${s}U/Android/data/com.tencent.mm/files/xfile\" \"${s}U/Download/WeiXin\" \"${s}U/Documents/WeiXin\" \"${s}U/Tencent/MicroMsg/Download\" \"${s}U/Android/data/com.tencent.mobileqq/Tencent/QQfile_recv\" \"${s}U/Android/data/com.tencent.mobileqq/files/QQfile_recv\" \"${s}U/Android/data/com.tencent.tim/Tencent/TIMfile_recv\" \"${s}U/Android/data/com.alibaba.android.rimet/files/Download\" \"${s}U/Android/data/com.ss.android.lark/files/Download\"; do",
+            "      for ACC in \"${s}MM\"/*; do",
+            "        [ -d \"${s}ACC\" ] || continue",
+            "        BASE=\"${s}{ACC##*/}\"",
+            "        case \"${s}BASE\" in",
+            "          Download|download|WeiXin|attachment|attachment2|image|image2|avatar|voice|voice2|video|sfs|sns|emoji|xlog|crash|fts|tmp|temp|finder|live|wallet|game|miniprogram) continue ;;",
+            "        esac",
+            "        for SUB in attachment attachment2 Download download openapi openim record favorite file files c2c chatfile; do",
+            "          [ -d \"${s}ACC/${s}SUB\" ] && echo \"${s}ACC/${s}SUB\"",
+            "        done",
+            "      done",
+            "    fi",
+            "  done",
+            "  for EXTRA in \"${s}U/Android/data/com.tencent.mm/files/Download\" \"${s}U/Android/data/com.tencent.mm/files/download\" \"${s}U/Android/data/com.tencent.mm/files/attachment\" \"${s}U/Android/data/com.tencent.mm/files/WeiXin\" \"${s}U/Android/data/com.tencent.mm/files/xfile\" \"${s}U/Android/data/com.tencent.mm/files/public\" \"${s}U/Download/WeiXin\" \"${s}U/Download/微信\" \"${s}U/Download/WeChat\" \"${s}U/Documents/WeiXin\" \"${s}U/Pictures/WeiXin\" \"${s}U/Movies/WeiXin\" \"${s}U/tencent/MicroMsg/Download\" \"${s}U/tencent/MicroMsg/download\" \"${s}U/Tencent/MicroMsg/Download\" \"${s}U/Android/data/com.tencent.mobileqq/Tencent/QQfile_recv\" \"${s}U/Android/data/com.tencent.mobileqq/files/QQfile_recv\" \"${s}U/tencent/QQfile_recv\" \"${s}U/Android/data/com.tencent.tim/Tencent/TIMfile_recv\" \"${s}U/Android/data/com.alibaba.android.rimet/files/Download\" \"${s}U/Android/data/com.ss.android.lark/files/Download\"; do",
             "    [ -d \"${s}EXTRA\" ] && echo \"${s}EXTRA\"",
             "  done",
             "done"
@@ -445,7 +448,17 @@ object ShizukuPrivateDirBridge {
             ")",
             "echo \"${s}DIRS\" | while IFS= read -r D; do",
             "  [ -n \"${s}D\" ] && [ -d \"${s}D\" ] || continue",
-            "  find \"${s}D\" -maxdepth 4 -type f -exec stat -c '%Z|%Y|%s|%n' {} + 2>/dev/null",
+            "  OUT=${s}(find \"${s}D\" -maxdepth 4 -type f -exec stat -c '%Z|%Y|%s|%n' {} + 2>/dev/null)",
+            "  if [ -n \"${s}OUT\" ]; then",
+            "    echo \"${s}OUT\"",
+            "  else",
+            "    find \"${s}D\" -maxdepth 4 -type f -exec stat -c '%Y|%Y|%s|%n' {} ';' 2>/dev/null",
+            "  fi",
+            "done",
+            // 宽域微信真实文档扩展名雷达：覆盖未知新版微信子目录中的常见办公文档/压缩包/APK
+            "for R in /storage/emulated/0/Android/data/com.tencent.mm/MicroMsg /storage/emulated/999/Android/data/com.tencent.mm/MicroMsg; do",
+            "  [ -d \"${s}R\" ] || continue",
+            "  find \"${s}R\" -maxdepth 4 -type f '(' -iname '*.pdf' -o -iname '*.doc' -o -iname '*.docx' -o -iname '*.xls' -o -iname '*.xlsx' -o -iname '*.ppt' -o -iname '*.pptx' -o -iname '*.wps' -o -iname '*.zip' -o -iname '*.rar' -o -iname '*.7z' -o -iname '*.txt' -o -iname '*.csv' -o -iname '*.ofd' -o -iname '*.apk' -o -iname '*.apk.1' -o -iname '*.epub' -o -iname '*.mp3' -o -iname '*.mp4' ')' -exec stat -c '%Z|%Y|%s|%n' {} + 2>/dev/null",
             "done"
         ).joinToString("\n")
         val raw = runShizukuShell(fullScript)
@@ -526,12 +539,26 @@ object ShizukuPrivateDirBridge {
                 RuntimeStateStore.appendLog("UserService 扫描异常，自动切换 Remote Shell 兜底：${err.message ?: "连接中断"}")
             }.getOrNull()
 
-            if (userSvcRes != null && (userSvcRes.isNotEmpty() || !shellFallbackReady)) {
+            if (!userSvcRes.isNullOrEmpty()) {
+                val newest = userSvcRes.firstOrNull()?.name ?: "无"
+                mainHandler.post {
+                    lastScanDiagnostic = "UserService 命中 ${userSvcRes.size} 个文件（最新：$newest）"
+                }
                 return userSvcRes
             }
         }
 
-        return scanViaShizukuShell(sinceEpochMs)
+        // 若 UserService 未连接或返回空（例如 Android 14–16 FUSE 限制 Java File.listFiles），强制走 Remote Shell 兜底！
+        val shellRes = scanViaShizukuShell(sinceEpochMs)
+        val diagText = if (shellRes.isNotEmpty()) {
+            "Remote Shell 命中 ${shellRes.size} 个文件（最新：${shellRes.first().name}）"
+        } else if (!binderAlive || !permissionGranted) {
+            "Shizuku 未运行或未授权"
+        } else {
+            "Shizuku 扫描返回 0 个文件（系统可能隔离了 Android/data 或微信尚未将文件落盘到外部存储）"
+        }
+        mainHandler.post { lastScanDiagnostic = diagText }
+        return shellRes
     }
 
     fun diagnoseWeChatDirs(): List<ShizukuDirDiag> {

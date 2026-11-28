@@ -42,6 +42,7 @@ object RuntimeStateStore {
     private const val KEY_SHIZUKU_TARGET_DIR = "shizuku_target_dir"
     private const val KEY_STALE_CLEANUP_30D = "stale_cleanup_30d_enabled"
     private const val KEY_ISOLATED_DIR_SIM = "isolated_dir_sim_enabled"
+    private const val KEY_WECHAT_ASSIST_PROBE = "wechat_assist_probe_enabled"
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -85,6 +86,11 @@ object RuntimeStateStore {
     var isolatedDirLastProbeFailed by mutableStateOf(false)
     var isolatedDirLastProbeReason by mutableStateOf("")
     var isolatedDirEventHits by mutableStateOf(0)
+    var wechatAssistProbeEnabled by mutableStateOf(true)
+    var wechatAssistLastHitCount by mutableStateOf(0)
+    var wechatAssistLastSummary by mutableStateOf("")
+    var mediaScanLastIndexedCount by mutableStateOf(0)
+    var mediaScanLastSummary by mutableStateOf("")
 
     private val handledKeys = linkedSetOf<String>()
 
@@ -115,6 +121,7 @@ object RuntimeStateStore {
         )
         staleCleanup30dEnabled = prefs.getBoolean(KEY_STALE_CLEANUP_30D, false)
         isolatedDirSimEnabled = prefs.getBoolean(KEY_ISOLATED_DIR_SIM, true)
+        wechatAssistProbeEnabled = prefs.getBoolean(KEY_WECHAT_ASSIST_PROBE, true)
 
         safTreeUris.clear()
         prefs.getStringSet(KEY_SAF_TREE_URIS, emptySet())?.let { safTreeUris.addAll(it) }
@@ -570,7 +577,8 @@ object RuntimeStateStore {
         shizukuAutoMoveDocs: Boolean = shizukuAutoMoveToDocuments,
         shizukuTarget: String = shizukuTargetDir,
         staleCleanup30d: Boolean = staleCleanup30dEnabled,
-        isolatedDirSim: Boolean = isolatedDirSimEnabled
+        isolatedDirSim: Boolean = isolatedDirSimEnabled,
+        wechatAssistProbe: Boolean = wechatAssistProbeEnabled
     ) {
         ensureInit(context)
         universalScanEnabled = universal
@@ -593,6 +601,7 @@ object RuntimeStateStore {
         )
         staleCleanup30dEnabled = staleCleanup30d
         isolatedDirSimEnabled = isolatedDirSim
+        wechatAssistProbeEnabled = wechatAssistProbe
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_UNIVERSAL_SCAN, universal)
@@ -613,6 +622,7 @@ object RuntimeStateStore {
             .putString(KEY_SHIZUKU_TARGET_DIR, shizukuTargetDir)
             .putBoolean(KEY_STALE_CLEANUP_30D, staleCleanup30d)
             .putBoolean(KEY_ISOLATED_DIR_SIM, isolatedDirSim)
+            .putBoolean(KEY_WECHAT_ASSIST_PROBE, wechatAssistProbe)
             .apply()
     }
 
@@ -626,6 +636,20 @@ object RuntimeStateStore {
     fun incrementIsolatedEventHit() {
         runOnMain {
             isolatedDirEventHits += 1
+        }
+    }
+
+    fun recordWeChatAssistResult(hitCount: Int, summary: String) {
+        runOnMain {
+            wechatAssistLastHitCount = hitCount
+            wechatAssistLastSummary = summary
+        }
+    }
+
+    fun recordMediaScanRebuildResult(indexedCount: Int, summary: String) {
+        runOnMain {
+            mediaScanLastIndexedCount = indexedCount
+            mediaScanLastSummary = summary
         }
     }
 

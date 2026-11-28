@@ -87,7 +87,10 @@ object NotificationHelper {
         ensureChannels(context)
 
         val intent = Intent(context, ShareReceiverActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
             putExtra(DownloadMonitorService.EXTRA_SOURCE_PATH, file.absolutePath)
             putExtra(DownloadMonitorService.EXTRA_APP_NAME, appName)
             putExtra(DownloadMonitorService.EXTRA_SUGGESTED_DIR, suggestedDir)
@@ -105,7 +108,7 @@ object NotificationHelper {
 
         if (!hasNotificationPermission(context)) return poppedDirectly
 
-        val requestCode = file.absolutePath.hashCode()
+        val requestCode = (file.absolutePath + "#" + (System.currentTimeMillis() / 3000L)).hashCode()
         val pi = PendingIntent.getActivity(
             context,
             requestCode,

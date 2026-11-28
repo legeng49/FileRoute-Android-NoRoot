@@ -122,6 +122,7 @@ class MainActivity : ComponentActivity() {
         RuntimeStateStore.ensureInit(applicationContext)
         NotificationHelper.ensureChannels(applicationContext)
         ShizukuPrivateDirBridge.init(applicationContext)
+        DownloadMonitorService.ensureStartedIfArmed(applicationContext)
         setContent {
             MaterialTheme(colorScheme = FileRouteColorScheme) {
                 Surface(
@@ -137,6 +138,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         ShizukuPrivateDirBridge.refreshState(applicationContext)
+        DownloadMonitorService.ensureStartedIfArmed(applicationContext)
     }
 }
 
@@ -933,10 +935,15 @@ private fun MonitorHomeTab(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("能耗仪表盘与下载守护", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            val liveRunning = DownloadMonitorService.isServiceRunning
                             Text(
-                                text = if (armed) "守护运行中 · 全盘下载监测已就绪" else "尚未开启后台监听，点击下方启动守护",
+                                text = when {
+                                    armed && liveRunning -> "前台守护运行中 · 已巡检 ${DownloadMonitorService.pollCount} 次（${DownloadMonitorService.lastPollTimeText}）"
+                                    armed -> "守护已启用（服务待拉起，点下方重启或切回后自动复活）"
+                                    else -> "尚未开启后台监听，点击下方启动守护"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (armed) Color(0xFF0F766E) else MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (armed && liveRunning) Color(0xFF0F766E) else if (armed) Color(0xFFB45309) else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
@@ -990,6 +997,9 @@ private fun MonitorHomeTab(
                         }
                     }
 
+                    var isTracingWeChat by remember { mutableStateOf(false) }
+                    var weChatTraceReport by remember { mutableStateOf<DownloadDiscoveryEngine.WeChatTraceReport?>(null) }
+
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = {
@@ -1008,7 +1018,8 @@ private fun MonitorHomeTab(
                                 } else {
                                     val needsShizukuLiveWatcher = (RuntimeStateStore.shizukuEnabled &&
                                         (ShizukuPrivateDirBridge.isReady() || (ShizukuPrivateDirBridge.binderAlive && ShizukuPrivateDirBridge.permissionGranted))) ||
-                                        RuntimeStateStore.isolatedDirSimEnabled
+                                        RuntimeStateStore.isolatedDirSimEnabled ||
+                                        RuntimeStateStore.wechatAssistProbeEnabled
                                     if (RuntimeStateStore.useEventTriggeredMode && !needsShizukuLiveWatcher) {
                                         context.stopService(svcIntent)
                                         DownloadTriggerWorker.scheduleNextTrigger(context)
@@ -1067,6 +1078,76 @@ private fun MonitorHomeTab(
                             Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("扫描最近下载")
+                        }
+                    }
+
+                    // 一键微信刚下载文件追踪雷达（覆盖 Shizuku + MediaStore DATE_ADDED + 大小写 tencent/Download/WeiXin + 实时诊断）
+                    FilledTonalButton(
+                        enabled = !isTracingWeChat,
+                        onClick = {
+                            isTracingWeChat = true
+                            val executor = Executors.newSingleThreadExecutor()
+                            val mainHandler = Handler(Looper.getMainLooper())
+                            executor.execute {
+                                val report = DownloadDiscoveryEngine.traceRecentWeChatDownloads(context)
+                                mainHandler.post {
+                                    weChatTraceReport = report
+                                    isTracingWeChat = false
+                                    Toast.makeText(
+                                        context,
+                                        if (report.foundCount > 0) "已定位 ${report.foundCount} 个微信近期文件：${report.latestFileName}"
+                                        else "近 30 分钟未发现微信落盘文件，请查看下方实机原因说明",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                                executor.shutdown()
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(42.dp)
+                    ) {
+                        Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isTracingWeChat) "正在全盘 + 私有目录追踪微信下载..." else "追踪刚下载的微信文件（30 分钟全通道雷达）")
+                    }
+
+                    weChatTraceReport?.let { rep ->
+                        Surface(
+                            color = if (rep.foundCount > 0) Color(0xFFF0FDFA) else Color(0xFFFFFBEB),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (rep.foundCount > 0) Color(0xFF99F6E4) else Color(0xFFFCD34D)
+                            )
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    if (rep.foundCount > 0) "微信追踪命中 ${rep.foundCount} 个文件（公共/MediaStore=${rep.publicAndMediaHits} · Shizuku=${rep.shizukuHits}）"
+                                    else "微信追踪实机报告：暂未捕获到落盘文件",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (rep.foundCount > 0) Color(0xFF0F766E) else Color(0xFF92400E)
+                                )
+                                Text(
+                                    "守护服务：${if (rep.serviceRunning) "运行中" else "未运行"} ｜ ${rep.shizukuStatus}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (rep.latestFilePath.isNotBlank()) {
+                                    Text(
+                                        "最新定位：${rep.latestFilePath.removePrefix("/storage/emulated/0")}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFF1D4ED8)
+                                    )
+                                }
+                                Text(
+                                    rep.guidance,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (rep.foundCount > 0) Color(0xFF115E59) else Color(0xFF78350F)
+                                )
+                            }
                         }
                     }
                 }
@@ -4622,6 +4703,231 @@ private fun SettingsManageTab(
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 微信专属辅助探测模式 + 媒体扫描强制重建卡片
+        item {
+            var isProbingWeChatAssist by remember { mutableStateOf(false) }
+            var weChatAssistResult by remember { mutableStateOf<DownloadDiscoveryEngine.WeChatAssistProbeResult?>(null) }
+            var isRebuildingMediaScan by remember { mutableStateOf(false) }
+            var mediaScanResult by remember { mutableStateOf<DownloadDiscoveryEngine.MediaScanRebuildResult?>(null) }
+            val assistHasFileReadPerm = DownloadDiscoveryEngine.hasAllFilesAccess()
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, Color(0xFFD1FAE5))
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                "微信专属辅助探测模式",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF065F46)
+                            )
+                            Text(
+                                "结合系统「文件读取权限」与 MediaStore DATA 字段精准过滤，优先匹配 Android/data/com.tencent.mm/MicroMsg/Download 等关键路径近 5 分钟内创建的微信文件。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = RuntimeStateStore.wechatAssistProbeEnabled,
+                            onCheckedChange = { enabled ->
+                                RuntimeStateStore.updateSettings(context, wechatAssistProbe = enabled)
+                                DownloadMonitorService.reloadIfRunning(context)
+                                Toast.makeText(
+                                    context,
+                                    if (enabled) "已开启微信专属辅助探测模式（5 分钟 DATA 精准过滤）" else "已关闭微信专属辅助探测模式",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        )
+                    }
+
+                    if (RuntimeStateStore.wechatAssistProbeEnabled) {
+                        Surface(
+                            color = if (assistHasFileReadPerm) Color(0xFFECFDF5) else Color(0xFFFFFBEB),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (assistHasFileReadPerm) Color(0xFFA7F3D0) else Color(0xFFFCD34D)
+                            )
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    if (assistHasFileReadPerm) "文件读取权限已就绪（所有文件访问已授予）"
+                                    else "引导步骤：请先授予本程序「文件读取权限（所有文件访问）」",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (assistHasFileReadPerm) Color(0xFF065F46) else Color(0xFF92400E)
+                                )
+                                Text(
+                                    "优先匹配路径：Android/data/com.tencent.mm/MicroMsg/Download · MicroMsg/*/Download · tencent/MicroMsg/Download · Download/WeiXin（最近 5 分钟）",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (!assistHasFileReadPerm) {
+                                        Button(
+                                            onClick = {
+                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                                    runCatching {
+                                                        context.startActivity(
+                                                            Intent(
+                                                                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                                                Uri.parse("package:${context.packageName}")
+                                                            )
+                                                        )
+                                                    }.onFailure {
+                                                        context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                                                    }
+                                                } else {
+                                                    context.startActivity(
+                                                        Intent(
+                                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                            Uri.parse("package:${context.packageName}")
+                                                        )
+                                                    )
+                                                }
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                        ) {
+                                            Text("授予文件读取权限", style = MaterialTheme.typography.labelMedium)
+                                        }
+                                    }
+                                    FilledTonalButton(
+                                        enabled = !isProbingWeChatAssist,
+                                        onClick = {
+                                            isProbingWeChatAssist = true
+                                            val executor = Executors.newSingleThreadExecutor()
+                                            val mainHandler = Handler(Looper.getMainLooper())
+                                            executor.execute {
+                                                val res = DownloadDiscoveryEngine.probeWeChatAssistMode(
+                                                    context = context,
+                                                    windowMinutes = 5,
+                                                    notifyUser = false
+                                                )
+                                                mainHandler.post {
+                                                    weChatAssistResult = res
+                                                    isProbingWeChatAssist = false
+                                                    Toast.makeText(
+                                                        context,
+                                                        res.summary,
+                                                        Toast.LENGTH_LONG
+                                                    ).show()
+                                                }
+                                                executor.shutdown()
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                    ) {
+                                        Text(
+                                            if (isProbingWeChatAssist) "正在探测近 5 分钟微信文件..." else "立即执行 5 分钟精准探测",
+                                            style = MaterialTheme.typography.labelMedium
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        val displaySummary = weChatAssistResult?.summary?.ifBlank { null }
+                            ?: RuntimeStateStore.wechatAssistLastSummary.ifBlank { null }
+                        if (displaySummary != null) {
+                            Text(
+                                displaySummary,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if ((weChatAssistResult?.matchedCount ?: RuntimeStateStore.wechatAssistLastHitCount) > 0) Color(0xFF065F46) else Color(0xFF92400E)
+                            )
+                        }
+                        val latestPath = weChatAssistResult?.latestFilePath.orEmpty()
+                        if (latestPath.isNotBlank()) {
+                            Text(
+                                "最新命中路径：${latestPath.removePrefix("/storage/emulated/0")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF1D4ED8)
+                            )
+                        }
+                    }
+
+                    // 媒体扫描强制重建模块（MediaScannerConnection 递归扫描 /sdcard/Android/data/com.tencent.mm/）
+                    Surface(
+                        color = Color(0xFFEFF6FF),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, Color(0xFFBFDBFE))
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                "媒体扫描强制重建（MediaScannerConnection）",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF1E3A8A)
+                            )
+                            Text(
+                                "调用 Android MediaScannerConnection 递归扫描 /sdcard/Android/data/com.tencent.mm/，强迫系统将微信新下载文件注册到 MediaStore 并立即唤醒监听逻辑捕获。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Button(
+                                enabled = !isRebuildingMediaScan,
+                                onClick = {
+                                    isRebuildingMediaScan = true
+                                    val executor = Executors.newSingleThreadExecutor()
+                                    val mainHandler = Handler(Looper.getMainLooper())
+                                    executor.execute {
+                                        val res = DownloadDiscoveryEngine.forceRebuildWeChatMediaIndex(context)
+                                        mainHandler.post {
+                                            mediaScanResult = res
+                                            isRebuildingMediaScan = false
+                                            Toast.makeText(
+                                                context,
+                                                res.summary,
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                        executor.shutdown()
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    if (isRebuildingMediaScan) "正在递归扫描并强制重建 MediaStore..." else "媒体扫描强制重建",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
+                            if (isRebuildingMediaScan) {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+                            val rebuildSummary = mediaScanResult?.summary?.ifBlank { null }
+                                ?: RuntimeStateStore.mediaScanLastSummary.ifBlank { null }
+                            if (rebuildSummary != null) {
+                                Text(
+                                    rebuildSummary,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFF1D4ED8)
+                                )
                             }
                         }
                     }

@@ -43,6 +43,16 @@ class PrivateDirUserService : IPrivateDirService.Stub {
         "amr", "silk", "slk", "aud", "idx", "index", "pb", "mmkv", "crc", "temp"
     )
 
+    // 宽域微信真实文档雷达扩展名白名单：即使微信 8.0.5x 新建未知子目录也能精准抓出真实文件、绝不被内部缓存淹没
+    private val userDocumentRadarExts = setOf(
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "wps", "et", "dps",
+        "txt", "md", "csv", "rtf", "ofd", "caj", "epub", "mobi", "azw3",
+        "zip", "rar", "7z", "tar", "gz", "bz2", "xz",
+        "apk", "1", "xapk", "apks", "exe", "dmg", "msi", "iso",
+        "mp3", "wav", "flac", "m4a", "aac", "ogg", "mp4", "mov", "mkv", "avi",
+        "dwg", "dxf", "psd", "ai", "fig", "sketch", "xmind", "emmx", "pages", "numbers", "key"
+    )
+
     // 注意：不再跳过 favorite（微信收藏夹下载的文件也在这里！）
     private val skipDirNames = setOf(
         "image", "image2", "avatar", "voice", "voice2", "video", "sfs", "sns",
@@ -191,9 +201,9 @@ class PrivateDirUserService : IPrivateDirService.Stub {
         }
 
         fun expandMicroMsgRoot(microMsgDir: File) {
-            if (!microMsgDir.exists() || !microMsgDir.isDirectory) return
-            // 微信顶层高优先下载目录
+            // 微信顶层高优先下载目录（同时兼容大小写 Download / download）
             addIfDir(File(microMsgDir, "Download"))
+            addIfDir(File(microMsgDir, "download"))
             addIfDir(File(microMsgDir, "WeiXin"))
             addIfDir(File(microMsgDir, "attachment"))
             addIfDir(File(microMsgDir, "attachment2"))
@@ -207,29 +217,45 @@ class PrivateDirUserService : IPrivateDirService.Stub {
                     addIfDir(File(child, "attachment"))
                     addIfDir(File(child, "attachment2"))
                     addIfDir(File(child, "Download"))
+                    addIfDir(File(child, "download"))
                     addIfDir(File(child, "openapi"))
                     addIfDir(File(child, "openim"))
                     addIfDir(File(child, "record"))
                     addIfDir(File(child, "favorite"))
                     addIfDir(File(child, "file"))
                     addIfDir(File(child, "files"))
+                    addIfDir(File(child, "c2c"))
+                    addIfDir(File(child, "chatfile"))
                 }
             }
         }
 
         for (root in discoverStorageRoots()) {
-            // 微信 8.0.x 全部聊天下载落盘位置（不再盲扫 com.tencent.mm/cache 与 files 根目录！）
+            // 微信 8.0.x 全部聊天下载落盘位置（兼容大小写与公共导出目录）
             expandMicroMsgRoot(File("$root/Android/data/com.tencent.mm/MicroMsg"))
+            expandMicroMsgRoot(File("$root/Android/data/com.tencent.mm/files/MicroMsg"))
             addIfDir(File("$root/Android/data/com.tencent.mm/files/Download"))
+            addIfDir(File("$root/Android/data/com.tencent.mm/files/download"))
             addIfDir(File("$root/Android/data/com.tencent.mm/files/attachment"))
             addIfDir(File("$root/Android/data/com.tencent.mm/files/WeiXin"))
             addIfDir(File("$root/Android/data/com.tencent.mm/files/xfile"))
+            addIfDir(File("$root/Android/data/com.tencent.mm/files/public"))
             addIfDir(File("$root/Download/WeiXin"))
+            addIfDir(File("$root/Download/微信"))
+            addIfDir(File("$root/Download/WeChat"))
             addIfDir(File("$root/Documents/WeiXin"))
+            addIfDir(File("$root/Pictures/WeiXin"))
+            addIfDir(File("$root/Movies/WeiXin"))
+            addIfDir(File("$root/DCIM/WeiXin"))
+            addIfDir(File("$root/tencent/MicroMsg/Download"))
+            addIfDir(File("$root/tencent/MicroMsg/download"))
             addIfDir(File("$root/Tencent/MicroMsg/Download"))
+            addIfDir(File("$root/Tencent/MicroMsg/download"))
             // QQ / TIM / 钉钉 / 飞书
             addIfDir(File("$root/Android/data/com.tencent.mobileqq/Tencent/QQfile_recv"))
             addIfDir(File("$root/Android/data/com.tencent.mobileqq/files/QQfile_recv"))
+            addIfDir(File("$root/tencent/QQfile_recv"))
+            addIfDir(File("$root/Tencent/QQfile_recv"))
             addIfDir(File("$root/Android/data/com.tencent.tim/Tencent/TIMfile_recv"))
             addIfDir(File("$root/Android/data/com.alibaba.android.rimet/files/Download"))
             addIfDir(File("$root/Android/data/com.ss.android.lark/files/Download"))
@@ -315,6 +341,18 @@ class PrivateDirUserService : IPrivateDirService.Stub {
             }
         }
 
+        // 3. 宽域微信真实文档扩展名雷达：覆盖 MicroMsg 与 files 下任意新版未知子目录（只抓真实用户文档/压缩包/安装包）
+        for (storageRoot in discoverStorageRoots()) {
+            val mmMicro = File("$storageRoot/Android/data/com.tencent.mm/MicroMsg")
+            val mmFiles = File("$storageRoot/Android/data/com.tencent.mm/files")
+            if (mmMicro.exists() && mmMicro.isDirectory) {
+                walkWeChatDocumentRadar(mmMicro, sinceEpochMs, depth = 0, maxDepth = 4, seen = seen, out = items)
+            }
+            if (mmFiles.exists() && mmFiles.isDirectory) {
+                walkWeChatDocumentRadar(mmFiles, sinceEpochMs, depth = 0, maxDepth = 3, seen = seen, out = items)
+            }
+        }
+
         items.sortByDescending { it.optLong("lastModified", 0L) }
         val result = JSONArray()
         val limit = items.size.coerceAtMost(800)
@@ -324,15 +362,61 @@ class PrivateDirUserService : IPrivateDirService.Stub {
         return result.toString()
     }
 
+    private fun walkWeChatDocumentRadar(
+        dir: File,
+        sinceEpochMs: Long,
+        depth: Int,
+        maxDepth: Int,
+        seen: MutableSet<String>,
+        out: MutableList<JSONObject>
+    ) {
+        if (depth > maxDepth || out.size >= 1200) return
+        val children = runCatching { dir.listFiles() }.getOrNull() ?: return
+        for (child in children) {
+            val name = child.name
+            if (name.startsWith(".")) continue
+            if (child.isDirectory) {
+                if (name.lowercase(Locale.ROOT) in skipDirNames) continue
+                walkWeChatDocumentRadar(child, sinceEpochMs, depth + 1, maxDepth, seen, out)
+            } else if (child.isFile) {
+                val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                if (ext !in userDocumentRadarExts) continue
+                val len = runCatching { child.length() }.getOrDefault(0L)
+                if (len <= 0L) continue
+                val (effectiveTs, ctimeTs) = getFileTimestamps(child)
+                if (sinceEpochMs > 0L && effectiveTs < sinceEpochMs) continue
+                val abs = child.absolutePath
+                if (seen.add(abs)) {
+                    out.add(
+                        JSONObject().apply {
+                            put("path", abs)
+                            put("name", name)
+                            put("size", len)
+                            put("lastModified", effectiveTs)
+                            put("ctime", ctimeTs)
+                            put("liveEvent", false)
+                        }
+                    )
+                }
+            }
+        }
+    }
+
     private fun scanDirViaLocalShell(
         dirPath: String,
         sinceEpochMs: Long,
         seen: MutableSet<String>,
         out: MutableList<JSONObject>
     ) {
-        val raw = runLocalExec(
+        var raw = runLocalExec(
             listOf("find", dirPath, "-maxdepth", "4", "-type", "f", "-exec", "stat", "-c", "%Z|%Y|%s|%n", "{}", "+")
         )
+        if (raw.isBlank()) {
+            // 兼容部分精简 toybox：回退使用 %Y|%s|%n 逐项探测
+            raw = runLocalExec(
+                listOf("find", dirPath, "-maxdepth", "4", "-type", "f", "-exec", "stat", "-c", "%Y|%Y|%s|%n", "{}", ";")
+            )
+        }
         if (raw.isBlank()) return
         for (line in raw.lineSequence()) {
             val parts = line.split('|', limit = 4)
