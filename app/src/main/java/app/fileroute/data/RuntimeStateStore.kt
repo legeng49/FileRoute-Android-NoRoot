@@ -41,6 +41,7 @@ object RuntimeStateStore {
     private const val KEY_SHIZUKU_AUTO_MOVE_DOCS = "shizuku_auto_move_docs"
     private const val KEY_SHIZUKU_TARGET_DIR = "shizuku_target_dir"
     private const val KEY_STALE_CLEANUP_30D = "stale_cleanup_30d_enabled"
+    private const val KEY_ISOLATED_DIR_SIM = "isolated_dir_sim_enabled"
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -80,6 +81,10 @@ object RuntimeStateStore {
     var shizukuAutoMoveToDocuments by mutableStateOf(false)
     var shizukuTargetDir by mutableStateOf("/storage/emulated/0/Documents/")
     var staleCleanup30dEnabled by mutableStateOf(false)
+    var isolatedDirSimEnabled by mutableStateOf(true)
+    var isolatedDirLastProbeFailed by mutableStateOf(false)
+    var isolatedDirLastProbeReason by mutableStateOf("")
+    var isolatedDirEventHits by mutableStateOf(0)
 
     private val handledKeys = linkedSetOf<String>()
 
@@ -109,6 +114,7 @@ object RuntimeStateStore {
                 ?.takeIf { it.isNotBlank() } ?: "/storage/emulated/0/Documents/"
         )
         staleCleanup30dEnabled = prefs.getBoolean(KEY_STALE_CLEANUP_30D, false)
+        isolatedDirSimEnabled = prefs.getBoolean(KEY_ISOLATED_DIR_SIM, true)
 
         safTreeUris.clear()
         prefs.getStringSet(KEY_SAF_TREE_URIS, emptySet())?.let { safTreeUris.addAll(it) }
@@ -563,7 +569,8 @@ object RuntimeStateStore {
         shizuku: Boolean = shizukuEnabled,
         shizukuAutoMoveDocs: Boolean = shizukuAutoMoveToDocuments,
         shizukuTarget: String = shizukuTargetDir,
-        staleCleanup30d: Boolean = staleCleanup30dEnabled
+        staleCleanup30d: Boolean = staleCleanup30dEnabled,
+        isolatedDirSim: Boolean = isolatedDirSimEnabled
     ) {
         ensureInit(context)
         universalScanEnabled = universal
@@ -585,6 +592,7 @@ object RuntimeStateStore {
             shizukuTarget.trim().ifBlank { "/storage/emulated/0/Documents/" }
         )
         staleCleanup30dEnabled = staleCleanup30d
+        isolatedDirSimEnabled = isolatedDirSim
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_UNIVERSAL_SCAN, universal)
@@ -604,7 +612,21 @@ object RuntimeStateStore {
             .putBoolean(KEY_SHIZUKU_AUTO_MOVE_DOCS, shizukuAutoMoveDocs)
             .putString(KEY_SHIZUKU_TARGET_DIR, shizukuTargetDir)
             .putBoolean(KEY_STALE_CLEANUP_30D, staleCleanup30d)
+            .putBoolean(KEY_ISOLATED_DIR_SIM, isolatedDirSim)
             .apply()
+    }
+
+    fun recordIsolatedProbeResult(failed: Boolean, reason: String) {
+        runOnMain {
+            isolatedDirLastProbeFailed = failed
+            isolatedDirLastProbeReason = reason
+        }
+    }
+
+    fun incrementIsolatedEventHit() {
+        runOnMain {
+            isolatedDirEventHits += 1
+        }
     }
 
     fun ignoreUpdateTag(context: Context, tag: String) {

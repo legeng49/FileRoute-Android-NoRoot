@@ -878,9 +878,7 @@ private fun MonitorHomeTab(
                         )
                         if (RuntimeStateStore.shizukuEnabled) {
                             HorizontalDivider(color = Color(0xFFF1F5F9))
-                            val shizukuReady = ShizukuPrivateDirBridge.binderAlive &&
-                                ShizukuPrivateDirBridge.permissionGranted &&
-                                ShizukuPrivateDirBridge.serviceBound
+                            val shizukuReady = ShizukuPrivateDirBridge.isReady()
                             PermissionActionRow(
                                 title = "5. Shizuku 微信/QQ 聊天直采",
                                 subtitle = ShizukuPrivateDirBridge.statusText,
@@ -900,7 +898,7 @@ private fun MonitorHomeTab(
                                             ShizukuPrivateDirBridge.requestPermission(context)
                                         }
                                         else -> {
-                                            ShizukuPrivateDirBridge.bindService(context)
+                                            ShizukuPrivateDirBridge.ensureReady(context)
                                         }
                                     }
                                 }
@@ -1008,7 +1006,9 @@ private fun MonitorHomeTab(
                                     RuntimeStateStore.updateSettings(context, armed = false)
                                     Toast.makeText(context, "已停止下载守护", Toast.LENGTH_SHORT).show()
                                 } else {
-                                    val needsShizukuLiveWatcher = RuntimeStateStore.shizukuEnabled && ShizukuPrivateDirBridge.isReady()
+                                    val needsShizukuLiveWatcher = (RuntimeStateStore.shizukuEnabled &&
+                                        (ShizukuPrivateDirBridge.isReady() || (ShizukuPrivateDirBridge.binderAlive && ShizukuPrivateDirBridge.permissionGranted))) ||
+                                        RuntimeStateStore.isolatedDirSimEnabled
                                     if (RuntimeStateStore.useEventTriggeredMode && !needsShizukuLiveWatcher) {
                                         context.stopService(svcIntent)
                                         DownloadTriggerWorker.scheduleNextTrigger(context)
@@ -1026,7 +1026,7 @@ private fun MonitorHomeTab(
                                     RuntimeStateStore.updateSettings(context, armed = true)
                                     Toast.makeText(
                                         context,
-                                        if (needsShizukuLiveWatcher) "守护已开启（含 Shizuku 微信/QQ 聊天私有目录实时监听）"
+                                        if (needsShizukuLiveWatcher) "守护已开启（含微信/QQ 私有与隔离目录实时监听）"
                                         else "免 Root 守护已开启",
                                         Toast.LENGTH_SHORT
                                     ).show()
@@ -4346,6 +4346,11 @@ private fun SettingsManageTab(
                         color = if (ShizukuPrivateDirBridge.isReady()) Color(0xFF0F766E) else MaterialTheme.colorScheme.onSurfaceVariant,
                         fontWeight = FontWeight.Medium
                     )
+                    Text(
+                        "运行引擎：${ShizukuPrivateDirBridge.engineSummary()}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF475569)
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             enabled = !isScanningShizuku,
@@ -4358,9 +4363,9 @@ private fun SettingsManageTab(
                                     !ShizukuPrivateDirBridge.permissionGranted -> {
                                         ShizukuPrivateDirBridge.requestPermission(context)
                                     }
-                                    !ShizukuPrivateDirBridge.serviceBound -> {
-                                        ShizukuPrivateDirBridge.bindService(context)
-                                        Toast.makeText(context, "正在重新连接 Shizuku 文件服务，请稍候 1 秒后再点扫描", Toast.LENGTH_SHORT).show()
+                                    !ShizukuPrivateDirBridge.isReady() -> {
+                                        ShizukuPrivateDirBridge.ensureReady(context)
+                                        Toast.makeText(context, "正在初始化 Shizuku 双引擎（UserService + Shell 通道），请 1 秒后再点扫描", Toast.LENGTH_SHORT).show()
                                     }
                                     else -> {
                                         isScanningShizuku = true
@@ -4368,9 +4373,10 @@ private fun SettingsManageTab(
                                         val mainHandler = Handler(Looper.getMainLooper())
                                         executor.execute {
                                             val diags = ShizukuPrivateDirBridge.diagnoseWeChatDirs()
+                                            // 使用 cutoffMillis = 0L 不受微信旧 mtime 限制，按内核 ctime 抓取全部最新微信聊天文件！
                                             val count = DownloadDiscoveryEngine.scanShizukuPrivateDirs(
                                                 context = context,
-                                                cutoffMillis = System.currentTimeMillis() - 7L * 24 * 60 * 60_000L,
+                                                cutoffMillis = 0L,
                                                 notifyUser = false,
                                                 includeAlreadyHandledInPending = true,
                                                 skipStabilityDebounce = true
@@ -4396,7 +4402,7 @@ private fun SettingsManageTab(
                                     isScanningShizuku -> "扫描中..."
                                     !ShizukuPrivateDirBridge.binderAlive -> "打开 Shizuku"
                                     !ShizukuPrivateDirBridge.permissionGranted -> "授权 Shizuku"
-                                    !ShizukuPrivateDirBridge.serviceBound -> "连接服务"
+                                    !ShizukuPrivateDirBridge.isReady() -> "连接服务"
                                     else -> "扫描并诊断微信目录"
                                 }
                             )
@@ -4432,12 +4438,189 @@ private fun SettingsManageTab(
                                     fontWeight = FontWeight.SemiBold,
                                     color = Color(0xFF0F766E)
                                 )
-                                shizukuDiags.take(6).forEach { d ->
+                                shizukuDiags.take(8).forEach { d ->
+                                    val statusTag = when {
+                                        !d.exists -> "目录不存在"
+                                        !d.readable && d.fileCount == 0 -> "无读取权限"
+                                        else -> "${d.fileCount} 文件 · ${d.probeMethod}"
+                                    }
                                     Text(
-                                        "${d.dirPath.removePrefix("/storage/emulated/0")}（${d.fileCount} 文件${if (d.latestFileName.isNotBlank()) " · 最新：${d.latestFileName}" else ""}）",
+                                        "${d.dirPath.removePrefix("/storage/emulated/0")}（$statusTag${if (d.latestFileName.isNotBlank()) " · 最新：${d.latestFileName}" else ""}）",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = Color(0xFFF1F5F9))
+
+                    // 针对应用隔离目录的模拟监听方案（MediaStore ContentObserver 变体 + 应用数据变化广播 + 失败引导）
+                    var isProbingIsolated by remember { mutableStateOf(false) }
+                    var isolatedProbeMsg by remember { mutableStateOf("") }
+                    val hasFileReadPermission = DownloadDiscoveryEngine.hasAllFilesAccess()
+                    val showIsolatedFailureGuide = RuntimeStateStore.isolatedDirLastProbeFailed || !hasFileReadPermission
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                "针对应用隔离目录的模拟监听方案",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                "利用 MediaStore ContentObserver 变体（Files/Downloads/Images/Video）与应用数据变化广播，协同捕捉微信/QQ 私有路径内部下载事件（已命中 ${RuntimeStateStore.isolatedDirEventHits} 次）",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = RuntimeStateStore.isolatedDirSimEnabled,
+                            onCheckedChange = { enabled ->
+                                RuntimeStateStore.updateSettings(context, isolatedDirSim = enabled)
+                                DownloadMonitorService.reloadIfRunning(context)
+                                Toast.makeText(
+                                    context,
+                                    if (enabled) "已开启应用隔离目录模拟监听方案" else "已关闭应用隔离目录模拟监听方案",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        )
+                    }
+
+                    if (RuntimeStateStore.isolatedDirSimEnabled) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                enabled = !isProbingIsolated,
+                                onClick = {
+                                    isProbingIsolated = true
+                                    val executor = Executors.newSingleThreadExecutor()
+                                    val mainHandler = Handler(Looper.getMainLooper())
+                                    executor.execute {
+                                        val res = DownloadDiscoveryEngine.probeIsolatedAppDownloads(context, "settings_manual")
+                                        mainHandler.post {
+                                            isProbingIsolated = false
+                                            isolatedProbeMsg = res.summary
+                                            Toast.makeText(
+                                                context,
+                                                if (res.detected) res.summary else "检测受限：请按下方引导开启系统文件读取权限并将目标应用设为白名单",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                        executor.shutdown()
+                                    }
+                                }
+                            ) {
+                                Text(if (isProbingIsolated) "检测中..." else "执行隔离目录模拟检测")
+                            }
+                        }
+
+                        if (isolatedProbeMsg.isNotBlank()) {
+                            Text(
+                                isolatedProbeMsg,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (RuntimeStateStore.isolatedDirLastProbeFailed) Color(0xFFB45309) else Color(0xFF0F766E)
+                            )
+                        }
+
+                        if (showIsolatedFailureGuide) {
+                            Surface(
+                                color = Color(0xFFFFFBEB),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, Color(0xFFFCD34D))
+                            ) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        "检测受限引导：开启系统「文件读取权限」并配置应用白名单",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color(0xFF92400E)
+                                    )
+                                    Text(
+                                        RuntimeStateStore.isolatedDirLastProbeReason.ifBlank {
+                                            "若微信/QQ 内部下载无法识别：1) 请先开启系统自带的「文件读取权限（所有文件访问）」；2) 将目标应用（微信 com.tencent.mm、QQ com.tencent.mobileqq）及归位 FileRoute 设为系统白名单（省电无限制 + 允许文件访问与后台关联）。"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFF78350F)
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Button(
+                                            onClick = {
+                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                                    runCatching {
+                                                        context.startActivity(
+                                                            Intent(
+                                                                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                                                Uri.parse("package:${context.packageName}")
+                                                            )
+                                                        )
+                                                    }.onFailure {
+                                                        context.startActivity(
+                                                            Intent(
+                                                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                                Uri.parse("package:${context.packageName}")
+                                                            )
+                                                        )
+                                                    }
+                                                } else {
+                                                    context.startActivity(
+                                                        Intent(
+                                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                            Uri.parse("package:${context.packageName}")
+                                                        )
+                                                    )
+                                                }
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                        ) {
+                                            Text("开启文件读取权限", style = MaterialTheme.typography.labelMedium)
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                runCatching {
+                                                    context.startActivity(
+                                                        Intent(
+                                                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                                            Uri.parse("package:${context.packageName}")
+                                                        )
+                                                    )
+                                                }.onFailure {
+                                                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                                }
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                        ) {
+                                            Text("设本应用白名单", style = MaterialTheme.typography.labelMedium)
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                runCatching {
+                                                    context.startActivity(
+                                                        Intent(
+                                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                            Uri.parse("package:com.tencent.mm")
+                                                        )
+                                                    )
+                                                }.onFailure {
+                                                    Toast.makeText(context, "请在系统设置 → 应用管理中将微信与 QQ 加入白名单", Toast.LENGTH_LONG).show()
+                                                }
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                        ) {
+                                            Text("微信白名单设置", style = MaterialTheme.typography.labelMedium)
+                                        }
+                                    }
                                 }
                             }
                         }

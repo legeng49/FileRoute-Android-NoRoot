@@ -11,4 +11,5 @@ interface IPrivateDirService {
     ParcelFileDescriptor openReadFd(String sourcePath) = 5;
     boolean deleteFile(String filePath) = 6;
     String diagnoseWeChatDirsJson(in String[] baseRoots) = 7;
+    String getRuntimeInfoJson() = 8;
 }

@@ -1,7 +1,11 @@
 package app.fileroute.service
 
+import android.app.DownloadManager
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.database.ContentObserver
 import android.net.Uri
@@ -13,6 +17,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.MediaStore
+import androidx.core.content.ContextCompat
 import app.fileroute.data.ChannelMode
 import app.fileroute.data.RouteAction
 import app.fileroute.data.RuntimeStateStore
@@ -24,10 +29,11 @@ import java.io.File
 import java.util.concurrent.Executors
 
 /**
- * 实时守护前台服务（Android 17 / API 37 适配 · 免 Root · 可选 Shizuku 微信/QQ 聊天私有目录实时监听）
- * 1. 同时挂载 Download 及所有子目录 FileObserver + MediaStore ContentObserver
- * 2. 若已开启并授权 Shizuku，自动以亮屏 2.5s / 灭屏 12s 的极低功耗频率巡检微信/QQ Android/data 私有目录
- * 3. 达到 Android 15–17 dataSync 6 小时限额时自动无缝移交 WorkManager 触发器，永不崩溃
+ * 实时守护前台服务（Android 17 / API 37 适配 · 免 Root · 可选 Shizuku + 应用隔离目录模拟监听）
+ * 1. 同时挂载 Download 及所有子目录 FileObserver + MediaStore ContentObserver 变体（Files/Downloads/Images/Video）
+ * 2. 若开启「针对应用隔离目录的模拟监听方案」，动态注册应用数据变化广播接收器捕捉微信/QQ 内部下载事件
+ * 3. 若已开启并授权 Shizuku，自动以亮屏 1.5s / 灭屏 10s 的低功耗频率巡检微信/QQ Android/data 私有目录
+ * 4. 达到 Android 15–17 dataSync 6 小时限额时自动无缝移交 WorkManager 触发器，永不崩溃
  */
 class DownloadMonitorService : Service() {
 
@@ -41,7 +47,9 @@ class DownloadMonitorService : Service() {
 
         fun reloadIfRunning(context: android.content.Context) {
             if (!RuntimeStateStore.guardArmed) return
-            if (RuntimeStateStore.useEventTriggeredMode && !(RuntimeStateStore.shizukuEnabled && ShizukuPrivateDirBridge.isReady())) return
+            val keepLive = (RuntimeStateStore.shizukuEnabled && ShizukuPrivateDirBridge.isReady()) ||
+                RuntimeStateStore.isolatedDirSimEnabled
+            if (RuntimeStateStore.useEventTriggeredMode && !keepLive) return
             val intent = Intent(context.applicationContext, DownloadMonitorService::class.java).apply {
                 action = ACTION_RELOAD_WATCHERS
             }
@@ -58,7 +66,11 @@ class DownloadMonitorService : Service() {
     private val observers = mutableListOf<FileObserver>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val shizukuPollInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private var mediaObserver: ContentObserver? = null
+    private var isolatedMediaObserver: ContentObserver? = null
+    private var appDataBroadcastReceiver: BroadcastReceiver? = null
+    private var mediaScannerFileReceiver: BroadcastReceiver? = null
 
     private val debouncedScanTask = Runnable {
         ioExecutor.execute {
@@ -70,18 +82,27 @@ class DownloadMonitorService : Service() {
         }
     }
 
-    // 自适应 Shizuku 私有目录增量巡检：亮屏 1.5 秒实时捕获微信聊天新下载并弹窗，灭屏自动降频至 10 秒省电
+    // 自适应 Shizuku 私有目录增量巡检：防重叠执行 + 自动重连 + 亮屏 1.5 秒捕获微信新文件
     private val shizukuPollTask: Runnable = object : Runnable {
         override fun run() {
-            if (RuntimeStateStore.shizukuEnabled && ShizukuPrivateDirBridge.isReady()) {
-                ioExecutor.execute {
-                    DownloadDiscoveryEngine.scanShizukuPrivateDirs(
-                        context = applicationContext,
-                        cutoffMillis = 0L,
-                        notifyUser = true,
-                        includeAlreadyHandledInPending = false,
-                        skipStabilityDebounce = false
-                    )
+            if (RuntimeStateStore.shizukuEnabled) {
+                if (!ShizukuPrivateDirBridge.isReady()) {
+                    ShizukuPrivateDirBridge.ensureReady(applicationContext)
+                }
+                if (ShizukuPrivateDirBridge.isReady() && shizukuPollInFlight.compareAndSet(false, true)) {
+                    ioExecutor.execute {
+                        try {
+                            DownloadDiscoveryEngine.scanShizukuPrivateDirs(
+                                context = applicationContext,
+                                cutoffMillis = 0L,
+                                notifyUser = true,
+                                includeAlreadyHandledInPending = false,
+                                skipStabilityDebounce = false
+                            )
+                        } finally {
+                            shizukuPollInFlight.set(false)
+                        }
+                    }
                 }
             }
             val pm = getSystemService(POWER_SERVICE) as? PowerManager
@@ -190,6 +211,95 @@ class DownloadMonitorService : Service() {
             contentResolver.registerContentObserver(MediaStore.Downloads.EXTERNAL_CONTENT_URI, true, co)
         }
         contentResolver.registerContentObserver(MediaStore.Files.getContentUri("external"), true, co)
+
+        // 针对应用隔离目录的模拟监听方案：MediaStore ContentObserver 变体 + 应用数据变化广播
+        unregisterIsolatedSimListeners()
+        if (RuntimeStateStore.isolatedDirSimEnabled) {
+            registerIsolatedSimListeners()
+        }
+    }
+
+    private fun registerIsolatedSimListeners() {
+        // 1. MediaStore ContentObserver 变体：区分 API 30+ INSERT/UPDATE flags，定向检查单条 URI 的微信/QQ 归属
+        val variantObserver = object : ContentObserver(mainHandler) {
+            override fun onChange(selfChange: Boolean, uri: Uri?) {
+                dispatchIsolatedSignal(uri, "MediaStore变体")
+            }
+
+            override fun onChange(selfChange: Boolean, uri: Uri?, flags: Int) {
+                dispatchIsolatedSignal(uri, "MediaStore变体(flags=$flags)")
+            }
+        }
+        isolatedMediaObserver = variantObserver
+        runCatching {
+            contentResolver.registerContentObserver(MediaStore.Files.getContentUri("external"), true, variantObserver)
+            contentResolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, variantObserver)
+            contentResolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, variantObserver)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                contentResolver.registerContentObserver(MediaStore.Downloads.EXTERNAL_CONTENT_URI, true, variantObserver)
+            }
+        }
+
+        // 2. 应用特有数据变化广播接收器（下载完成、新媒体写入、微信/QQ 下载广播）
+        val broadcastReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val actionName = intent?.action ?: "unknown"
+                dispatchIsolatedSignal(intent?.data, "应用广播:$actionName")
+            }
+        }
+        appDataBroadcastReceiver = broadcastReceiver
+        val appFilter = IntentFilter().apply {
+            addAction(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+            addAction("android.hardware.action.NEW_PICTURE")
+            addAction("android.hardware.action.NEW_VIDEO")
+            addAction("com.tencent.mm.plugin.downloader.action.DOWNLOAD_COMPLETE")
+            addAction("com.tencent.mm.action.BIZSHORTCUT")
+            addAction("com.tencent.mobileqq.action.FILE_DOWNLOAD_COMPLETE")
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                broadcastReceiver,
+                appFilter,
+                ContextCompat.RECEIVER_EXPORTED
+            )
+        }
+
+        // 3. 单独为 file:// 协议注册 ACTION_MEDIA_SCANNER_SCAN_FILE（微信/QQ 导出或保存文件常发此广播）
+        val scannerReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                dispatchIsolatedSignal(intent?.data, "媒体扫描广播")
+            }
+        }
+        mediaScannerFileReceiver = scannerReceiver
+        val scannerFilter = IntentFilter(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE).apply {
+            addDataScheme("file")
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                scannerReceiver,
+                scannerFilter,
+                ContextCompat.RECEIVER_EXPORTED
+            )
+        }
+        RuntimeStateStore.appendLog("已挂载应用隔离目录模拟监听（MediaStore 变体 + 应用数据变化广播）")
+    }
+
+    private fun unregisterIsolatedSimListeners() {
+        isolatedMediaObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
+        isolatedMediaObserver = null
+        appDataBroadcastReceiver?.let { runCatching { unregisterReceiver(it) } }
+        appDataBroadcastReceiver = null
+        mediaScannerFileReceiver?.let { runCatching { unregisterReceiver(it) } }
+        mediaScannerFileReceiver = null
+    }
+
+    private fun dispatchIsolatedSignal(uri: Uri?, source: String) {
+        if (!RuntimeStateStore.isolatedDirSimEnabled) return
+        ioExecutor.execute {
+            DownloadDiscoveryEngine.inspectChangedMediaUri(applicationContext, uri, source)
+        }
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
@@ -204,6 +314,7 @@ class DownloadMonitorService : Service() {
         observers.forEach { it.stopWatching() }
         observers.clear()
         mediaObserver?.let { contentResolver.unregisterContentObserver(it) }
+        unregisterIsolatedSimListeners()
         ioExecutor.shutdownNow()
         RuntimeStateStore.appendLog("前台实时守护已停止")
         super.onDestroy()

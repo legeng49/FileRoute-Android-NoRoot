@@ -36,24 +36,246 @@ object DownloadDiscoveryEngine {
 
     /**
      * 建立微信/QQ 私有目录文件基线快照：
-     * 记录启动前已经存在的文件路径与体积，此后只要出现任何新路径或体积增长，
-     * 即使微信保留了发送方旧的 lastModified 时间戳，也能 100% 在 1.5 秒内捕获并弹出目录修改框！
+     * 记录启动前已经存在的文件路径与体积（但自动放行最近 3 分钟内刚点击下载的新文件！），
+     * 结合内核 Os.lstat ctime 与 UID 2000 FileObserver，即使微信保留了发送方旧的 mtime 时间戳，也能秒级捕获！
      */
     fun seedShizukuBaseline(context: Context): Int {
         if (!RuntimeStateStore.shizukuEnabled || !ShizukuPrivateDirBridge.isReady()) return 0
         val entries = ShizukuPrivateDirBridge.scanPrivateChatDirs(context, 0L)
+        val recentGraceCutoff = System.currentTimeMillis() - 180_000L
+        var seeded = 0
         for (e in entries) {
-            if (e.path.isNotBlank() && e.size > 0L) {
+            if (e.path.isNotBlank() && e.size > 0L && !e.fromLiveEvent && e.lastModified < recentGraceCutoff) {
                 shizukuKnownSizes[e.path] = e.size
+                seeded++
             }
         }
         shizukuBaselineReady.set(true)
-        return entries.size
+        return seeded
     }
 
     fun buildWeChatChatSafInitialUri(): Uri {
         return Uri.parse(
             "content://com.android.externalstorage.documents/document/primary%3AAndroid%2Fdata%2Fcom.tencent.mm%2FMicroMsg%2FDownload"
+        )
+    }
+
+    data class IsolatedDirProbeResult(
+        val detected: Boolean,
+        val matchedCount: Int,
+        val hasFileReadPerm: Boolean,
+        val shizukuReady: Boolean,
+        val summary: String,
+        val failureGuidance: String?
+    )
+
+    private val ISOLATED_TARGET_PACKAGES = setOf(
+        "com.tencent.mm",
+        "com.tencent.mobileqq",
+        "com.tencent.tim",
+        "com.alibaba.android.rimet",
+        "com.ss.android.lark"
+    )
+
+    /**
+     * 针对应用隔离目录的模拟监听核心回调：
+     * 接收 MediaStore ContentObserver 变体（含单条变更 URI）或应用数据变化广播，
+     * 精准提取微信/QQ 归属文件并联动 Shizuku/SAF 私有目录扫描。
+     */
+    fun inspectChangedMediaUri(
+        context: Context,
+        changedUri: Uri?,
+        triggerSource: String
+    ): Int {
+        RuntimeStateStore.ensureInit(context)
+        if (!RuntimeStateStore.isolatedDirSimEnabled) return 0
+        var hits = 0
+        val cutoffMillis = System.currentTimeMillis() - 5 * 60_000L
+
+        // 1. 若携带具体 file:// 或 content:// 变更 URI，立即定点探测
+        if (changedUri != null) {
+            if ("file".equals(changedUri.scheme, ignoreCase = true)) {
+                val p = changedUri.path
+                if (!p.isNullOrBlank()) {
+                    val f = File(p)
+                    val lower = p.lowercase(Locale.ROOT)
+                    if (f.exists() && f.isFile && (lower.contains("weixin") || lower.contains("micromsg") || lower.contains("qq") || lower.contains("tencent"))) {
+                        hits += scanAndProcessRecent(context, lookbackMinutes = 3, notifyUser = true)
+                    }
+                }
+            } else if ("content".equals(changedUri.scheme, ignoreCase = true)) {
+                runCatching {
+                    val projection = buildList {
+                        add(MediaStore.MediaColumns.DATA)
+                        add(MediaStore.MediaColumns.DISPLAY_NAME)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            add(MediaStore.MediaColumns.OWNER_PACKAGE_NAME)
+                            add(MediaStore.MediaColumns.RELATIVE_PATH)
+                        }
+                    }.toTypedArray()
+                    context.contentResolver.query(changedUri, projection, null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val dataIdx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+                            val relIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH) else -1
+                            val pkgIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) c.getColumnIndex(MediaStore.MediaColumns.OWNER_PACKAGE_NAME) else -1
+                            val rawPath = if (dataIdx >= 0) c.getString(dataIdx) else ""
+                            val rel = if (relIdx >= 0) c.getString(relIdx) else ""
+                            val pkg = if (pkgIdx >= 0) c.getString(pkgIdx) else ""
+                            val combined = "$rawPath|$rel|$pkg".lowercase(Locale.ROOT)
+                            if (combined.contains("tencent") || combined.contains("weixin") || combined.contains("micromsg") || combined.contains("qq")) {
+                                RuntimeStateStore.incrementIsolatedEventHit()
+                                RuntimeStateStore.appendLog("隔离目录模拟监听命中 [${triggerSource}]：$rawPath（包名：${pkg.ifBlank { "路径匹配" }}）")
+                                hits += scanAndProcessRecent(context, lookbackMinutes = 3, notifyUser = true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. 联动 Shizuku 与 SAF 私有目录捕获（广播或 MediaStore 触发时立即补扫）
+        if (RuntimeStateStore.shizukuEnabled && ShizukuPrivateDirBridge.isReady()) {
+            val shzHits = scanShizukuPrivateDirs(
+                context = context,
+                cutoffMillis = cutoffMillis,
+                notifyUser = true,
+                includeAlreadyHandledInPending = false,
+                skipStabilityDebounce = false
+            )
+            if (shzHits > 0) {
+                RuntimeStateStore.incrementIsolatedEventHit()
+                hits += shzHits
+            }
+        }
+        if (hits == 0) {
+            hits += scanAndProcessRecent(context, lookbackMinutes = 3, notifyUser = true)
+        }
+        if (hits > 0) {
+            RuntimeStateStore.recordIsolatedProbeResult(false, "")
+        }
+        return hits
+    }
+
+    /**
+     * 执行隔离目录模拟检测：
+     * 检测 MediaStore 变体查询、系统文件读取权限、微信/QQ 私有目录及 Shizuku/SAF 可读性；
+     * 若检测失败，记录明确失败原因并触发引导用户开启系统「文件读取权限」+ 将目标应用设为白名单。
+     */
+    fun probeIsolatedAppDownloads(
+        context: Context,
+        triggerSource: String = "manual_probe"
+    ): IsolatedDirProbeResult {
+        RuntimeStateStore.ensureInit(context)
+        val hasReadPerm = hasAllFilesAccess()
+        val shizukuReady = RuntimeStateStore.shizukuEnabled && ShizukuPrivateDirBridge.isReady()
+
+        if (!hasReadPerm) {
+            val reason = "未开启系统「所有文件访问 / 文件读取权限」，无法监听或读取微信/QQ 下载目录。"
+            RuntimeStateStore.recordIsolatedProbeResult(true, reason)
+            RuntimeStateStore.appendLog("隔离目录模拟检测失败（$triggerSource）：$reason")
+            return IsolatedDirProbeResult(
+                detected = false,
+                matchedCount = 0,
+                hasFileReadPerm = false,
+                shizukuReady = shizukuReady,
+                summary = reason,
+                failureGuidance = "请先开启系统自带的「文件读取权限（所有文件访问）」，并将微信（com.tencent.mm）、QQ（com.tencent.mobileqq）与归位 FileRoute 加入系统白名单。"
+            )
+        }
+
+        var matchedCount = 0
+        // 1. MediaStore 变体查询（检查近 30 天微信/QQ 归属或路径记录）
+        val cutoffSec = (System.currentTimeMillis() - 30L * 24 * 60 * 60_000L) / 1000L
+        val probeUris = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(MediaStore.Downloads.EXTERNAL_CONTENT_URI)
+            }
+            add(MediaStore.Files.getContentUri("external"))
+            add(MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+            add(MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+        }
+        val projection = buildList {
+            add(MediaStore.MediaColumns.DATA)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(MediaStore.MediaColumns.OWNER_PACKAGE_NAME)
+                add(MediaStore.MediaColumns.RELATIVE_PATH)
+            }
+        }.toTypedArray()
+
+        for (uri in probeUris) {
+            runCatching {
+                context.contentResolver.query(
+                    uri,
+                    projection,
+                    "${MediaStore.MediaColumns.DATE_MODIFIED} >= ?",
+                    arrayOf(cutoffSec.toString()),
+                    "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+                )?.use { cursor ->
+                    val dataIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                    val pkgIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) cursor.getColumnIndex(MediaStore.MediaColumns.OWNER_PACKAGE_NAME) else -1
+                    val relIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH) else -1
+                    var scanned = 0
+                    while (cursor.moveToNext() && scanned < 80) {
+                        scanned++
+                        val p = if (dataIdx >= 0) cursor.getString(dataIdx).orEmpty() else ""
+                        val pkg = if (pkgIdx >= 0) cursor.getString(pkgIdx).orEmpty().lowercase(Locale.ROOT) else ""
+                        val rel = if (relIdx >= 0) cursor.getString(relIdx).orEmpty() else ""
+                        val combined = "$p|$rel".lowercase(Locale.ROOT)
+                        if (pkg in ISOLATED_TARGET_PACKAGES || combined.contains("micromsg") || combined.contains("weixin") || combined.contains("qqfile_recv")) {
+                            matchedCount++
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. 检查 Shizuku 私有目录与直接目录可读性
+        var privateReadable = false
+        if (shizukuReady) {
+            val shzEntries = ShizukuPrivateDirBridge.scanPrivateChatDirs(context, 0L)
+            if (shzEntries.isNotEmpty()) {
+                privateReadable = true
+                matchedCount += shzEntries.size
+            }
+        }
+        val extRoot = Environment.getExternalStorageDirectory().absolutePath
+        val directPrivateDirs = listOf(
+            File("$extRoot/Android/data/com.tencent.mm/MicroMsg/Download"),
+            File("$extRoot/Android/data/com.tencent.mobileqq/Tencent/QQfile_recv"),
+            File("$extRoot/Tencent/MicroMsg/Download"),
+            File("$extRoot/Download/WeiXin")
+        )
+        for (d in directPrivateDirs) {
+            if (d.exists() && d.canRead() && (runCatching { d.listFiles()?.isNotEmpty() }.getOrDefault(false))) {
+                privateReadable = true
+            }
+        }
+
+        val detected = privateReadable || matchedCount > 0 || RuntimeStateStore.safTreeUris.isNotEmpty()
+        if (!detected) {
+            val reason = "Android 分区存储已隔离微信/QQ 私有目录，且 MediaStore 变体暂未捕获到近期记录。"
+            RuntimeStateStore.recordIsolatedProbeResult(true, reason)
+            RuntimeStateStore.appendLog("隔离目录模拟检测受限（$triggerSource）：$reason")
+            return IsolatedDirProbeResult(
+                detected = false,
+                matchedCount = 0,
+                hasFileReadPerm = true,
+                shizukuReady = shizukuReady,
+                summary = reason,
+                failureGuidance = "请确认已开启系统自带「文件读取权限（所有文件访问 + 文件与媒体）」，并将微信（com.tencent.mm）、QQ（com.tencent.mobileqq）与归位 FileRoute 设为系统白名单（省电无限制 + 允许后台关联），或授权 Shizuku / SAF 微信目录。"
+            )
+        }
+
+        RuntimeStateStore.recordIsolatedProbeResult(false, "")
+        val okMsg = "隔离目录模拟监听正常（命中 $matchedCount 条微信/QQ 信号，Shizuku=${if (shizukuReady) "已就绪" else "回退模式"}）"
+        RuntimeStateStore.appendLog(okMsg)
+        return IsolatedDirProbeResult(
+            detected = true,
+            matchedCount = matchedCount,
+            hasFileReadPerm = true,
+            shizukuReady = shizukuReady,
+            summary = okMsg,
+            failureGuidance = null
         )
     }
 
@@ -226,13 +448,13 @@ object DownloadDiscoveryEngine {
     ): Int {
         if (!RuntimeStateStore.shizukuEnabled || !ShizukuPrivateDirBridge.isReady()) return 0
 
-        // 实时巡检若尚未初始化基线，先建立快照（同时放行最近 90 秒内刚点击下载的新文件）
+        // 实时巡检若尚未初始化基线，先建立快照（放行最近 3 分钟内刚点击下载的新文件）
         val isLiveDiffPoll = notifyUser && !skipStabilityDebounce
         if (isLiveDiffPoll && !shizukuBaselineReady.get()) {
             val initialEntries = ShizukuPrivateDirBridge.scanPrivateChatDirs(context, 0L)
-            val recentThreshold = System.currentTimeMillis() - 90_000L
+            val recentThreshold = System.currentTimeMillis() - 180_000L
             for (e in initialEntries) {
-                if (e.path.isNotBlank() && e.size > 0L && e.lastModified < recentThreshold) {
+                if (e.path.isNotBlank() && e.size > 0L && !e.fromLiveEvent && e.lastModified < recentThreshold) {
                     shizukuKnownSizes[e.path] = e.size
                 }
             }
@@ -257,8 +479,8 @@ object DownloadDiscoveryEngine {
 
             if (isLiveDiffPoll) {
                 val knownSize = shizukuKnownSizes[entry.path]
-                // 路径和体积与基线完全一致 => 属于之前已经存在的旧文件，跳过实时弹窗
-                if (knownSize != null && knownSize == entry.size) continue
+                // 若非实时 FileObserver 事件且路径+体积与基线完全一致 => 历史旧文件，跳过实时弹窗
+                if (!entry.fromLiveEvent && knownSize != null && knownSize == entry.size) continue
                 if (alreadyHandled) {
                     shizukuKnownSizes[entry.path] = entry.size
                     continue
@@ -861,13 +1083,14 @@ object DownloadDiscoveryEngine {
                     finalSavedPath = savedPath
                     if (!copyOnly) src.delete()
                     RuntimeStateStore.removePendingByPath(sourcePath)
-                } else if (sourcePath.contains("/Android/data/", ignoreCase = true) && ShizukuPrivateDirBridge.isReady()) {
+                } else if (ShizukuPrivateDirBridge.isReady()) {
                     fromLabel = sourcePath
-                    // 首选：通过 Shizuku ParcelFileDescriptor 由主 App 进程直接写入 Documents（避免 UID 2000 写盘导致文件管理器不可见）
-                    val pfd = ShizukuPrivateDirBridge.openReadFd(sourcePath)
-                    if (pfd != null) {
-                        val expectedSize = runCatching { pfd.statSize }.getOrDefault(-1L)
-                        val (written, savedPath) = ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+                    // 统一支持 UserService ParcelFileDescriptor 与 Shizuku Remote Shell 流式直读，
+                    // 由主 App 进程写入 /storage/emulated/0/Documents/...，确保系统文件管理器立即可见！
+                    val streamPair = ShizukuPrivateDirBridge.openReadStream(sourcePath)
+                    if (streamPair != null) {
+                        val (inputStream, expectedSize) = streamPair
+                        val (written, savedPath) = inputStream.use { input ->
                             writeStreamToTargetOrMediaStore(input)
                         }
                         if (written <= 0L || savedPath == null) return false
@@ -876,10 +1099,11 @@ object DownloadDiscoveryEngine {
                         finalSavedPath = savedPath
                         if (!copyOnly) {
                             ShizukuPrivateDirBridge.deleteFile(sourcePath)
+                            shizukuKnownSizes.remove(sourcePath)
                         }
                         RuntimeStateStore.removePendingByPath(sourcePath)
                     } else {
-                        // 兜底回退：若 FD 不可用，使用远程 transferFile
+                        // 兜底回退：若流式读取不可用，使用远程 transferFile
                         val transferred = ShizukuPrivateDirBridge.transferFile(
                             sourcePath = sourcePath,
                             targetPath = uniqueTarget.absolutePath,
@@ -888,6 +1112,7 @@ object DownloadDiscoveryEngine {
                         if (!transferred || !uniqueTarget.exists()) return false
                         fileSize = uniqueTarget.length()
                         finalSavedPath = uniqueTarget.absolutePath
+                        if (!copyOnly) shizukuKnownSizes.remove(sourcePath)
                         RuntimeStateStore.removePendingByPath(sourcePath)
                     }
                 } else {
