@@ -54,10 +54,74 @@ object ShizukuPrivateDirBridge {
 
     private val IGNORED_SHELL_EXTS = setOf(
         "tmp", "crdownload", "part", "download", "pending", "bak", "nomedia",
-        "log", "xlog", "db", "db-wal", "db-shm", "dat", "cfg", "bin", "so",
-        "dex", "odex", "vdex", "art", "ini", "lock", "crypt", "msg", "thumb",
-        "amr", "silk", "slk", "aud", "idx", "index", "pb", "mmkv", "crc", "temp"
+        "log", "xlog", "db", "db-wal", "db-shm", "sqlite", "dat", "cfg", "bin", "so",
+        "dex", "odex", "vdex", "art", "ini", "conf", "lock", "lck", "crypt", "msg", "thumb",
+        "amr", "silk", "slk", "aud", "idx", "index", "pb", "proto", "mmkv", "crc", "temp",
+        "xml", "json", "html", "htm", "js", "css", "properties", "plist", "map", "meta",
+        "cache", "res", "jar", "wal", "shm", "0", "1", "2"
     )
+
+    private val RICH_DOC_EXTS = setOf(
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "wps", "et", "dps",
+        "ofd", "caj", "epub", "mobi", "azw3", "rtf", "csv", "md",
+        "zip", "rar", "7z", "tar", "gz", "apk", "xapk", "apks",
+        "dwg", "dxf", "psd", "xmind", "pages", "numbers", "key"
+    )
+
+    private val WECHAT_NOISE_SEGMENTS = setOf(
+        "record", "xlog", "log", "logs", "crash", "sfs", "fts", "sns", "emoji",
+        "avatar", "image", "image2", "voice", "voice2", "video", "webview",
+        "wxacache", "wxafiles", "wxanewfiles", "appbrand", "checkresupdate",
+        "finder", "live", "wallet", "mmkv", "kvcomm", "shared_prefs", "databases",
+        "tinker", "matrix", "mars", "voip", "ilink", "pag", "flutter", "game",
+        "miniprogram", "bizimg", "vusericon", "brandicon", "dex", "oat"
+    )
+
+    private val WECHAT_NOISE_NAME_TOKENS = listOf(
+        "xlog", "chatlog", "chat_log", "chattext", "chat_text", "msghistory", "msg_history",
+        "enmicromsg", "mmkv", "kvcomm", "crash", "tinker", "matrix", "mars_", "wx_log",
+        "wechat_log", "wxa_", "debug", "trace", "stat_", "dump", "fts_", "record_", "manifest",
+        "config", "report_log", "sfs_"
+    )
+
+    private fun isRichDocument(name: String): Boolean {
+        val lower = name.lowercase(Locale.ROOT)
+        if (lower.endsWith(".apk.1")) return true
+        return lower.substringAfterLast('.', "") in RICH_DOC_EXTS
+    }
+
+    private fun isWeChatInternalNoise(absPath: String, name: String): Boolean {
+        val lowerPath = absPath.lowercase(Locale.ROOT)
+        val lowerName = name.lowercase(Locale.ROOT)
+        if (lowerName.startsWith(".")) return true
+        if (lowerName.endsWith(".apk.1")) return false
+        val ext = lowerName.substringAfterLast('.', "")
+        if (ext.isEmpty() || ext in IGNORED_SHELL_EXTS) return true
+        val isWeChat = lowerPath.contains("com.tencent.mm") || lowerPath.contains("micromsg")
+        if (!isWeChat) return false
+
+        val segments = lowerPath.split('/')
+        if (segments.any { it in WECHAT_NOISE_SEGMENTS }) {
+            val isPdfCache = lowerPath.contains("/xfile/") || lowerPath.contains("/xweb_pdf/") || lowerPath.contains("/tbs/")
+            if (!isPdfCache || !isRichDocument(name)) return true
+        }
+        if (lowerPath.contains("/files/public/") && !isRichDocument(name)) return true
+
+        val base = lowerName.substringBeforeLast('.')
+        val isHash = base.length >= 24 && base.all { it in '0'..'9' || it in 'a'..'f' || it == '_' || it == '-' }
+        if (ext == "txt") {
+            val inDownloadDir = lowerPath.contains("/micromsg/download/") ||
+                lowerPath.contains("/download/weixin/") ||
+                lowerPath.contains("/download/微信/") ||
+                (segments.size >= 2 && segments[segments.size - 2] == "download")
+            if (!inDownloadDir) return true
+            if (WECHAT_NOISE_NAME_TOKENS.any { lowerName.contains(it) } || isHash) return true
+        }
+        if (!isRichDocument(name) && (WECHAT_NOISE_NAME_TOKENS.any { lowerName.contains(it) } || isHash)) {
+            return true
+        }
+        return false
+    }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bgExecutor = Executors.newSingleThreadExecutor()
@@ -423,15 +487,15 @@ object ShizukuPrivateDirBridge {
             "        [ -d \"${s}ACC\" ] || continue",
             "        BASE=\"${s}{ACC##*/}\"",
             "        case \"${s}BASE\" in",
-            "          Download|download|WeiXin|attachment|attachment2|image|image2|avatar|voice|voice2|video|sfs|sns|emoji|xlog|crash|fts|tmp|temp|finder|live|wallet|game|miniprogram) continue ;;",
+            "          Download|download|WeiXin|attachment|attachment2|image|image2|avatar|voice|voice2|video|sfs|sns|emoji|xlog|log|logs|crash|fts|tmp|temp|finder|live|wallet|game|miniprogram|record|mmkv) continue ;;",
             "        esac",
-            "        for SUB in attachment attachment2 Download download openapi openim record favorite file files c2c chatfile; do",
+            "        for SUB in attachment attachment2 Download download openapi favorite file chatfile; do",
             "          [ -d \"${s}ACC/${s}SUB\" ] && echo \"${s}ACC/${s}SUB\"",
             "        done",
             "      done",
             "    fi",
             "  done",
-            "  for EXTRA in \"${s}U/Android/data/com.tencent.mm/files/Download\" \"${s}U/Android/data/com.tencent.mm/files/download\" \"${s}U/Android/data/com.tencent.mm/files/attachment\" \"${s}U/Android/data/com.tencent.mm/files/WeiXin\" \"${s}U/Android/data/com.tencent.mm/files/xfile\" \"${s}U/Android/data/com.tencent.mm/files/public\" \"${s}U/Download/WeiXin\" \"${s}U/Download/微信\" \"${s}U/Download/WeChat\" \"${s}U/Documents/WeiXin\" \"${s}U/Pictures/WeiXin\" \"${s}U/Movies/WeiXin\" \"${s}U/tencent/MicroMsg/Download\" \"${s}U/tencent/MicroMsg/download\" \"${s}U/Tencent/MicroMsg/Download\" \"${s}U/Android/data/com.tencent.mobileqq/Tencent/QQfile_recv\" \"${s}U/Android/data/com.tencent.mobileqq/files/QQfile_recv\" \"${s}U/tencent/QQfile_recv\" \"${s}U/Android/data/com.tencent.tim/Tencent/TIMfile_recv\" \"${s}U/Android/data/com.alibaba.android.rimet/files/Download\" \"${s}U/Android/data/com.ss.android.lark/files/Download\"; do",
+            "  for EXTRA in \"${s}U/Android/data/com.tencent.mm/files/Download\" \"${s}U/Android/data/com.tencent.mm/files/download\" \"${s}U/Android/data/com.tencent.mm/files/attachment\" \"${s}U/Android/data/com.tencent.mm/files/WeiXin\" \"${s}U/Android/data/com.tencent.mm/files/xfile\" \"${s}U/Android/data/com.tencent.mm/files/xweb_pdf\" \"${s}U/Android/data/com.tencent.mm/cache/xfile\" \"${s}U/Android/data/com.tencent.mm/cache/xweb_pdf\" \"${s}U/Android/data/com.tencent.mm/cache/tbs\" \"${s}U/Download/WeiXin\" \"${s}U/Download/微信\" \"${s}U/Download/WeChat\" \"${s}U/Documents/WeiXin\" \"${s}U/tencent/MicroMsg/Download\" \"${s}U/tencent/MicroMsg/download\" \"${s}U/Tencent/MicroMsg/Download\" \"${s}U/Android/data/com.tencent.mobileqq/Tencent/QQfile_recv\" \"${s}U/Android/data/com.tencent.mobileqq/files/QQfile_recv\" \"${s}U/tencent/QQfile_recv\" \"${s}U/Android/data/com.tencent.tim/Tencent/TIMfile_recv\" \"${s}U/Android/data/com.alibaba.android.rimet/files/Download\" \"${s}U/Android/data/com.ss.android.lark/files/Download\"; do",
             "    [ -d \"${s}EXTRA\" ] && echo \"${s}EXTRA\"",
             "  done",
             "done"
@@ -448,18 +512,22 @@ object ShizukuPrivateDirBridge {
             ")",
             "echo \"${s}DIRS\" | while IFS= read -r D; do",
             "  [ -n \"${s}D\" ] && [ -d \"${s}D\" ] || continue",
-            "  OUT=${s}(find \"${s}D\" -maxdepth 4 -type f -exec stat -c '%Z|%Y|%s|%n' {} + 2>/dev/null)",
+            "  OUT=${s}(find \"${s}D\" -maxdepth 5 -type f -exec stat -c '%Z|%Y|%s|%n' {} + 2>/dev/null)",
             "  if [ -n \"${s}OUT\" ]; then",
             "    echo \"${s}OUT\"",
             "  else",
-            "    find \"${s}D\" -maxdepth 4 -type f -exec stat -c '%Y|%Y|%s|%n' {} ';' 2>/dev/null",
+            "    find \"${s}D\" -maxdepth 5 -type f -exec stat -c '%Y|%Y|%s|%n' {} ';' 2>/dev/null",
             "  fi",
             "done",
-            // 宽域微信真实文档扩展名雷达：覆盖未知新版微信子目录中的常见办公文档/压缩包/APK
-            "for R in /storage/emulated/0/Android/data/com.tencent.mm/MicroMsg /storage/emulated/999/Android/data/com.tencent.mm/MicroMsg; do",
+            // 7 层全微信 PDF/Office/压缩包深度雷达（严格排除 *.txt 避免程序聊天文本干扰）
+            "for R in /storage/emulated/0/Android/data/com.tencent.mm /storage/emulated/999/Android/data/com.tencent.mm; do",
             "  [ -d \"${s}R\" ] || continue",
-            "  find \"${s}R\" -maxdepth 4 -type f '(' -iname '*.pdf' -o -iname '*.doc' -o -iname '*.docx' -o -iname '*.xls' -o -iname '*.xlsx' -o -iname '*.ppt' -o -iname '*.pptx' -o -iname '*.wps' -o -iname '*.zip' -o -iname '*.rar' -o -iname '*.7z' -o -iname '*.txt' -o -iname '*.csv' -o -iname '*.ofd' -o -iname '*.apk' -o -iname '*.apk.1' -o -iname '*.epub' -o -iname '*.mp3' -o -iname '*.mp4' ')' -exec stat -c '%Z|%Y|%s|%n' {} + 2>/dev/null",
-            "done"
+            "  find \"${s}R\" -maxdepth 7 -type f '(' -iname '*.pdf' -o -iname '*.doc' -o -iname '*.docx' -o -iname '*.xls' -o -iname '*.xlsx' -o -iname '*.ppt' -o -iname '*.pptx' -o -iname '*.wps' -o -iname '*.et' -o -iname '*.dps' -o -iname '*.ofd' -o -iname '*.caj' -o -iname '*.zip' -o -iname '*.rar' -o -iname '*.7z' -o -iname '*.epub' -o -iname '*.apk' -o -iname '*.apk.1' -o -iname '*.xmind' -o -iname '*.csv' ')' -exec stat -c '%Z|%Y|%s|%n' {} + 2>/dev/null",
+            "done",
+            // 同步覆盖系统 Download 下微信/WPS 可能另存出的近期 PDF/文档
+            "if [ -d /storage/emulated/0/Download ]; then",
+            "  find /storage/emulated/0/Download -maxdepth 3 -type f '(' -iname '*.pdf' -o -iname '*.doc' -o -iname '*.docx' -o -iname '*.xls' -o -iname '*.xlsx' -o -iname '*.ppt' -o -iname '*.pptx' -o -iname '*.wps' ')' -exec stat -c '%Z|%Y|%s|%n' {} + 2>/dev/null",
+            "fi"
         ).joinToString("\n")
         val raw = runShizukuShell(fullScript)
         if (raw.isBlank()) return emptyList()
@@ -474,9 +542,7 @@ object ShizukuPrivateDirBridge {
             val absPath = parts[3].trim()
             if (size <= 0L || absPath.isBlank()) continue
             val name = absPath.substringAfterLast('/')
-            if (name.startsWith(".")) continue
-            val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
-            if (ext.isEmpty() || ext in IGNORED_SHELL_EXTS) continue
+            if (isWeChatInternalNoise(absPath, name)) continue
             val ctimeMs = ctimeSec * 1000L
             val mtimeMs = mtimeSec * 1000L
             val effectiveMs = maxOf(ctimeMs, mtimeMs)
@@ -494,7 +560,9 @@ object ShizukuPrivateDirBridge {
                 )
             }
         }
-        return results.sortedByDescending { it.lastModified }.take(800)
+        return results
+            .sortedWith(compareByDescending<ShizukuFileEntry> { isRichDocument(it.name) }.thenByDescending { it.lastModified })
+            .take(800)
     }
 
     fun scanPrivateChatDirs(context: Context, sinceEpochMs: Long): List<ShizukuFileEntry> {
@@ -509,6 +577,9 @@ object ShizukuPrivateDirBridge {
                     .forEach { targetDirs.add(it.trimEnd('/')) }
             }
 
+        val mergedMap = linkedMapOf<String, ShizukuFileEntry>()
+        var userSvcCount = 0
+
         val svc = remoteService
         if (svc != null) {
             val userSvcRes = runCatching {
@@ -522,11 +593,14 @@ object ShizukuPrivateDirBridge {
                 val list = ArrayList<ShizukuFileEntry>(arr.length())
                 for (i in 0 until arr.length()) {
                     val obj = arr.getJSONObject(i)
+                    val path = obj.optString("path")
+                    val name = obj.optString("name")
+                    if (isWeChatInternalNoise(path, name)) continue
                     val lm = obj.optLong("lastModified", 0L)
                     list.add(
                         ShizukuFileEntry(
-                            path = obj.optString("path"),
-                            name = obj.optString("name"),
+                            path = path,
+                            name = name,
                             size = obj.optLong("size", 0L),
                             lastModified = lm,
                             ctime = obj.optLong("ctime", lm),
@@ -540,25 +614,39 @@ object ShizukuPrivateDirBridge {
             }.getOrNull()
 
             if (!userSvcRes.isNullOrEmpty()) {
-                val newest = userSvcRes.firstOrNull()?.name ?: "无"
-                mainHandler.post {
-                    lastScanDiagnostic = "UserService 命中 ${userSvcRes.size} 个文件（最新：$newest）"
-                }
-                return userSvcRes
+                userSvcCount = userSvcRes.size
+                userSvcRes.forEach { mergedMap.putIfAbsent(it.path, it) }
             }
         }
 
-        // 若 UserService 未连接或返回空（例如 Android 14–16 FUSE 限制 Java File.listFiles），强制走 Remote Shell 兜底！
-        val shellRes = scanViaShizukuShell(sinceEpochMs)
-        val diagText = if (shellRes.isNotEmpty()) {
-            "Remote Shell 命中 ${shellRes.size} 个文件（最新：${shellRes.first().name}）"
+        val hasRichDocFromUserSvc = mergedMap.values.any { isRichDocument(it.name) }
+        // 若 UserService 未连接、返回空、或未命中任何 PDF/办公文档，自动融合 Remote Shell 7 层深度 PDF 雷达，杜绝遗漏！
+        var shellCount = 0
+        if (mergedMap.isEmpty() || !hasRichDocFromUserSvc) {
+            val shellRes = scanViaShizukuShell(sinceEpochMs)
+            shellCount = shellRes.size
+            shellRes.forEach { mergedMap.putIfAbsent(it.path, it) }
+        }
+
+        val finalList = mergedMap.values
+            .sortedWith(compareByDescending<ShizukuFileEntry> { isRichDocument(it.name) }.thenByDescending { it.lastModified })
+            .take(800)
+
+        val diagText = if (finalList.isNotEmpty()) {
+            val newest = finalList.first().name
+            val engineLabel = when {
+                userSvcCount > 0 && shellCount > 0 -> "双引擎融合（UserService + Shell PDF 雷达）"
+                userSvcCount > 0 -> "UserService"
+                else -> "Remote Shell 7 层 PDF 雷达"
+            }
+            "$engineLabel 命中 ${finalList.size} 个纯净文件（优先展示：${newest}）"
         } else if (!binderAlive || !permissionGranted) {
             "Shizuku 未运行或未授权"
         } else {
-            "Shizuku 扫描返回 0 个文件（系统可能隔离了 Android/data 或微信尚未将文件落盘到外部存储）"
+            "Shizuku 扫描返回 0 个有效文档（已过滤微信内部聊天文本与日志，请确认 PDF 已在微信内点击下载或打开）"
         }
         mainHandler.post { lastScanDiagnostic = diagText }
-        return shellRes
+        return finalList
     }
 
     fun diagnoseWeChatDirs(): List<ShizukuDirDiag> {

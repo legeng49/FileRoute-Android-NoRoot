@@ -14,8 +14,8 @@ android {
         applicationId = "app.fileroute"
         minSdk = 26
         targetSdk = 37
-        versionCode = 14
-        versionName = "3.5.2-android17"
+        versionCode = 16
+        versionName = "3.5.4-android17"
     }
 
     signingConfigs {

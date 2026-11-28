@@ -20,16 +20,21 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
-    <!-- 允许检测并拉起可选 Shizuku 管理器，以及跳转微信/QQ 系统白名单权限页 -->
+    <!-- 允许检测并拉起可选 Shizuku 管理器、微信/QQ 以及 MIUI/HyperOS 省电与安全中心豁免页 -->
     <queries>
         <package android:name="moe.shizuku.privileged.api" />
         <package android:name="com.tencent.mm" />
         <package android:name="com.tencent.mobileqq" />
         <package android:name="com.tencent.tim" />
+        <package android:name="com.miui.powerkeeper" />
+        <package android:name="com.miui.securitycenter" />
     </queries>
 
     <supports-screens

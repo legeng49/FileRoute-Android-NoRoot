@@ -82,6 +82,7 @@ import app.fileroute.service.DownloadMonitorService
 import app.fileroute.util.DownloadDiscoveryEngine
 import app.fileroute.util.NativeDirectoryPicker
 import app.fileroute.util.NotificationHelper
+import app.fileroute.util.SystemInterceptionDiagnostics
 import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
@@ -3027,11 +3028,19 @@ private fun SettingsManageTab(
         }
     }
 
-    fun launchNativeFilePicker(initialPath: String, onPicked: (String) -> Unit) {
+    fun launchSystemSafPicker(initialPath: String, onPicked: (String) -> Unit) {
         val normalizedInit = NativeDirectoryPicker.normalizeCanonicalPath(initialPath)
-        pendingPickerInitialPath = normalizedInit
+        val safInit = NativeDirectoryPicker.resolveSafSelectableInitialPath(normalizedInit)
+        if (NativeDirectoryPicker.isSafRestrictedRoot(normalizedInit)) {
+            Toast.makeText(
+                context,
+                "Android 11+ 系统禁止 SAF 直选 Documents/Download 根目录，已自动定位至子文件夹（也可点右上角新建文件夹后确定）",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        pendingPickerInitialPath = safInit
         pendingPickerCallback = onPicked
-        val intent = NativeDirectoryPicker.buildDocumentTreeIntent(normalizedInit)
+        val intent = NativeDirectoryPicker.buildDocumentTreeIntent(safInit)
         runCatching {
             documentPickerLauncher.launch(intent)
         }.onFailure {
@@ -3044,6 +3053,17 @@ private fun SettingsManageTab(
             fallbackBrowserInitialPath = normalizedInit
             fallbackBrowserCallback = onPicked
         }
+    }
+
+    fun launchNativeFilePicker(initialPath: String, onPicked: (String) -> Unit) {
+        val normalizedInit = NativeDirectoryPicker.normalizeCanonicalPath(initialPath)
+        // 已授予「所有文件访问权限」时直接打开内置图形化目录浏览器，支持一键选定 Documents/ 根目录，彻底绕过 Android 11+ SAF「无法使用此文件夹」隐私拦截！
+        if (DownloadDiscoveryEngine.hasAllFilesAccess()) {
+            fallbackBrowserInitialPath = normalizedInit
+            fallbackBrowserCallback = onPicked
+            return
+        }
+        launchSystemSafPicker(normalizedInit, onPicked)
     }
 
     var showTargetPathsPanel by remember { mutableStateOf(true) }
@@ -3501,7 +3521,7 @@ private fun SettingsManageTab(
                     if (showTargetPathsPanel) {
                         Surface(color = Color(0xFFEFF6FF), shape = RoundedCornerShape(10.dp)) {
                             Text(
-                                "点击任意「文档选择器」按钮将通过 Android 原生 Intent (ACTION_OPEN_DOCUMENT_TREE) 拉起系统文档选择器或文件管理器，选定目录后自动规范化为 /storage/emulated/0/.../，避免手动输入绝对路径出错。",
+                                "已针对 Android 11+ / HyperOS 系统提示「无法使用此文件夹（为保护您的隐私）」做优化：授予「所有文件访问」后点击按钮将直接弹出内置图形化目录浏览器，可一键选定 Documents/ 根目录或任意子文件夹（弹窗内也支持切换系统 SAF，且自动定位至可选子目录 Documents/归位文档/）。",
                                 modifier = Modifier.fillMaxWidth().padding(10.dp),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color(0xFF1E40AF)
@@ -4935,6 +4955,240 @@ private fun SettingsManageTab(
             }
         }
 
+        // 系统扫描与拦截诊断卡片（UsageStatsManager / AccessibilityService / MIUI & HyperOS 静默拦截排查与豁免指导）
+        item {
+            var interceptionReport by remember { mutableStateOf(SystemInterceptionDiagnostics.runDiagnostics(context)) }
+            var showExemptionGuidePage by remember { mutableStateOf(false) }
+
+            val borderColor = when (interceptionReport.riskLevel) {
+                "HIGH" -> Color(0xFFFCA5A5)
+                "MEDIUM" -> Color(0xFFFCD34D)
+                else -> Color(0xFFA7F3D0)
+            }
+            val badgeBg = when (interceptionReport.riskLevel) {
+                "HIGH" -> Color(0xFFFEF2F2)
+                "MEDIUM" -> Color(0xFFFFFBEB)
+                else -> Color(0xFFECFDF5)
+            }
+            val badgeFg = when (interceptionReport.riskLevel) {
+                "HIGH" -> Color(0xFFB91C1C)
+                "MEDIUM" -> Color(0xFF92400E)
+                else -> Color(0xFF065F46)
+            }
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, borderColor)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                "系统扫描与拦截诊断",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF312E81)
+                            )
+                            Text(
+                                "${interceptionReport.romLabel} · 待机分组：${interceptionReport.standbyBucketLabel}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Surface(
+                            color = badgeBg,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, borderColor)
+                        ) {
+                            Text(
+                                when (interceptionReport.riskLevel) {
+                                    "HIGH" -> "高拦截风险"
+                                    "MEDIUM" -> "存在拦截项"
+                                    else -> "放行正常"
+                                },
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = badgeFg
+                            )
+                        }
+                    }
+
+                    Text(
+                        interceptionReport.summary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = badgeFg
+                    )
+
+                    interceptionReport.items.forEach { check ->
+                        Surface(
+                            color = if (check.passed) Color(0xFFF0FDF4) else Color(0xFFF8FAFC),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, if (check.passed) Color(0xFFBBF7D0) else Color(0xFFE2E8F0))
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        "[${check.apiTag}] ${check.title}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (check.passed) Color(0xFF065F46) else Color(0xFF0F172A)
+                                    )
+                                    Text(
+                                        check.detail,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                FilledTonalButton(
+                                    onClick = {
+                                        SystemInterceptionDiagnostics.openExemptionAction(context, check.actionType)
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Text(check.actionLabel, style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                interceptionReport = SystemInterceptionDiagnostics.runDiagnostics(context)
+                                RuntimeStateStore.appendLog("系统拦截诊断：${interceptionReport.summary}")
+                                Toast.makeText(context, "已刷新系统拦截诊断结果", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("重新扫描诊断", style = MaterialTheme.typography.labelMedium)
+                        }
+                        Button(
+                            onClick = { showExemptionGuidePage = true },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("打开豁免指导页", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+
+            if (showExemptionGuidePage) {
+                AlertDialog(
+                    onDismissRequest = { showExemptionGuidePage = false },
+                    title = {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("后台监听豁免指导", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "${interceptionReport.romLabel} · 逐项一键直达系统设置页",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    },
+                    text = {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                "MIUI / HyperOS 省电策略（神隐模式）与安全中心拦截器常在切回微信后静默冻结后台监听或吞掉弹窗。请按顺序完成以下 5 项豁免：",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+
+                            val guideSteps = listOf(
+                                Triple(
+                                    "1. 省电策略设为「无限制」",
+                                    "设置 → 应用管理 → 归位 FileRoute → 省电策略 → 选择「无限制」（避免 PowerKeeper 冻结后台服务）。",
+                                    SystemInterceptionDiagnostics.ACTION_MIUI_POWER to "去设省电无限制"
+                                ),
+                                Triple(
+                                    "2. 开启「应用自启动」并加锁后台",
+                                    "手机管家 → 自启动管理 → 勾选「归位 FileRoute」，并在多任务界面下拉应用卡片加锁。",
+                                    SystemInterceptionDiagnostics.ACTION_MIUI_AUTOSTART to "去开应用自启动"
+                                ),
+                                Triple(
+                                    "3. 授予 UsageStatsManager 权限",
+                                    "隐私保护 → 特殊权限 → 使用情况访问权限 → 开启「归位 FileRoute」，用于检测待机分组降级与前台切换。",
+                                    SystemInterceptionDiagnostics.ACTION_USAGE_STATS to "去授 UsageStats"
+                                ),
+                                Triple(
+                                    "4. 检查 AccessibilityService 状态",
+                                    "更多设置 → 无障碍 → 排查辅助监听通道是否被系统省电策略或安全拦截器关闭。",
+                                    SystemInterceptionDiagnostics.ACTION_ACCESSIBILITY to "打开无障碍设置"
+                                ),
+                                Triple(
+                                    "5. 允许「后台弹出界面」与悬浮窗",
+                                    "应用权限管理 → 勾选「后台弹出界面」「锁屏显示」「显示悬浮窗」，防止微信下载文件后目录选择框被静默屏蔽。",
+                                    SystemInterceptionDiagnostics.ACTION_MIUI_BG_POPUP to "去放行后台弹窗"
+                                )
+                            )
+
+                            guideSteps.forEach { (stepTitle, stepDesc, actionPair) ->
+                                Surface(
+                                    color = Color(0xFFF8FAFC),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                                ) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(stepTitle, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                                        Text(stepDesc, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        FilledTonalButton(
+                                            onClick = {
+                                                SystemInterceptionDiagnostics.openExemptionAction(context, actionPair.first)
+                                            },
+                                            modifier = Modifier.fillMaxWidth(),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                        ) {
+                                            Text(actionPair.second, style = MaterialTheme.typography.labelMedium)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                interceptionReport = SystemInterceptionDiagnostics.runDiagnostics(context)
+                                Toast.makeText(context, interceptionReport.summary, Toast.LENGTH_LONG).show()
+                                showExemptionGuidePage = false
+                            }
+                        ) {
+                            Text("刷新复检并关闭")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showExemptionGuidePage = false }) {
+                            Text("稍后处理")
+                        }
+                    }
+                )
+            }
+        }
+
         // GitHub Releases 自动更新设置卡片
         item {
             var repoInput by remember { mutableStateOf(RuntimeStateStore.githubUpdateRepo) }
@@ -5017,6 +5271,14 @@ private fun SettingsManageTab(
                     "已选定规范路径：$normalized",
                     Toast.LENGTH_SHORT
                 ).show()
+            },
+            onOpenSystemPicker = {
+                val cb = onConfirmCb
+                fallbackBrowserInitialPath = null
+                fallbackBrowserCallback = null
+                if (cb != null) {
+                    launchSystemSafPicker(initPath, cb)
+                }
             }
         )
     }

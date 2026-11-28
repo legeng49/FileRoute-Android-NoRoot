@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
+import java.io.File
 import java.net.URLDecoder
 
 /**
@@ -99,6 +100,38 @@ object NativeDirectoryPicker {
     }
 
     /**
+     * 判断是否为 Android 11+ 系统 SAF 文档选择器禁止直接选取的受限根目录（会导致「无法使用此文件夹：为保护您的隐私」）
+     */
+    fun isSafRestrictedRoot(canonicalPath: String): Boolean {
+        val norm = normalizeCanonicalPath(canonicalPath).trimEnd('/')
+        val extRoot = externalRoot()
+        if (norm.equals(extRoot, ignoreCase = true)) return true
+        val rel = norm.removePrefix("$extRoot/").lowercase()
+        return rel == "documents" || rel == "download" || rel == "downloads" ||
+            rel == "android/data" || rel == "android/obb"
+    }
+
+    /**
+     * 若目标为受限根目录，自动映射并预建可被 SAF 合法选中的子目录，避免系统弹出「无法使用此文件夹」
+     */
+    fun resolveSafSelectableInitialPath(canonicalPath: String): String {
+        val norm = normalizeCanonicalPath(canonicalPath).trimEnd('/')
+        val extRoot = externalRoot()
+        val rel = norm.removePrefix("$extRoot/").lowercase()
+        val mapped = when {
+            norm.equals(extRoot, ignoreCase = true) || rel == "documents" -> "$extRoot/Documents/归位文档"
+            rel == "download" || rel == "downloads" -> "$extRoot/Download/归位下载"
+            rel == "android/data" || rel == "android/obb" -> "$extRoot/Documents/归位文档"
+            else -> norm
+        }
+        runCatching {
+            val dir = File(mapped)
+            if (!dir.exists()) dir.mkdirs()
+        }
+        return normalizeCanonicalPath(mapped)
+    }
+
+    /**
      * 构造 Android 原生系统「文档选择器（Document Picker）」Intent
      */
     fun buildDocumentTreeIntent(initialCanonicalPath: String? = null): Intent {
@@ -114,7 +147,8 @@ object NativeDirectoryPicker {
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !initialCanonicalPath.isNullOrBlank()) {
-            buildInitialDocumentUri(initialCanonicalPath)?.let { initialUri ->
+            val safeInitial = resolveSafSelectableInitialPath(initialCanonicalPath)
+            buildInitialDocumentUri(safeInitial)?.let { initialUri ->
                 intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, initialUri)
             }
         }
@@ -126,7 +160,7 @@ object NativeDirectoryPicker {
             val norm = normalizeCanonicalPath(canonicalPath).trimEnd('/')
             val extRoot = externalRoot()
             val docId = when {
-                norm.equals(extRoot, ignoreCase = true) -> "primary:"
+                norm.equals(extRoot, ignoreCase = true) -> "primary:Documents/归位文档"
                 norm.startsWith("$extRoot/", ignoreCase = true) -> {
                     val rel = norm.substring(extRoot.length + 1)
                     "primary:$rel"
